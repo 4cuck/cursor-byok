@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"regexp"
 	"strconv"
@@ -102,6 +103,38 @@ func completedOpenAIToolArgsJSON(accumulator *openAIToolAccumulator) ([]byte, er
 		return nil, fmt.Errorf("openai returned non-object tool input for %s", toolName)
 	}
 	return []byte(trimmed), nil
+}
+
+// isOutputLimitFinishReason reports whether the provider stopped because the
+// output token limit was reached.
+func isOutputLimitFinishReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens", "max_output_tokens":
+		return true
+	default:
+		return false
+	}
+}
+
+// openAIToolArgsCutOff reports whether the arguments of the last tool call of a
+// finished response stop before the JSON value is complete. limitReached says
+// the provider reported the output token limit; arguments that are empty or do
+// not parse are then taken as cut off. Without that report only JSON that ends
+// too early counts, because some relays finish such a response as "tool_calls".
+func openAIToolArgsCutOff(raw string, limitReached bool) bool {
+	args := strings.TrimSpace(raw)
+	if args == "" {
+		return limitReached
+	}
+	repaired := repairOpenAIToolArgsEscapes(args)
+	if json.Valid([]byte(args)) || json.Valid([]byte(repaired)) {
+		return false
+	}
+	if limitReached {
+		return true
+	}
+	var value any
+	return errors.Is(json.NewDecoder(strings.NewReader(repaired)).Decode(&value), io.ErrUnexpectedEOF)
 }
 
 // recoverOpenAIToolArgsJSON 尝试修复畸形工具参数 JSON。

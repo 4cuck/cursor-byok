@@ -8,6 +8,7 @@ import (
 	"errors"
 	"strings"
 
+	modeladapter "cursor/internal/backend/agent/model"
 	"cursor/internal/logger"
 )
 
@@ -49,12 +50,9 @@ func (service *Service) handleMaxOutputTokensRecovery(stream *ActiveStream, conv
 		return true, err
 	}
 	// 只追加提示不调预算对思考模型无效：思考 token 计入 max_tokens，原预算既然被
-	// 思考耗尽，同预算续写必然再次截断。给续写 pass 一次性有界抬升 max_tokens 下限
-	//（固定值，不做倍数放大；目录已覆盖的思考模型首次请求已按目录上限抬升，极少走到）。
-	stream.mu.Lock()
-	stream.MaxOutputTokensRecoveryFloor = nextMaxOutputTokensRecoveryFloor(stream.ProviderRequestMaxTokens)
-	recoveryFloor := stream.MaxOutputTokensRecoveryFloor
-	stream.mu.Unlock()
+	// 思考耗尽，同预算续写必然再次截断。本回合余下的 pass 有界抬升 max_tokens 下限
+	//（固定值，不做倍数放大；目录已覆盖的模型首次请求已按目录上限抬升，极少走到）。
+	recoveryFloor := raiseOutputBudgetFloor(stream)
 	if service.debug != nil {
 		service.debug.LogRuntime(context.Background(), requestID, conversationID, "max_output_tokens_recovery_triggered", map[string]any{
 			"provider_pass":         providerPass,
@@ -91,6 +89,81 @@ func nextMaxOutputTokensRecoveryFloor(previousMaxTokens int) int {
 		return maxOutputTokensRecoveryMinBudget
 	}
 	return previousMaxTokens
+}
+
+// raiseOutputBudgetFloor raises the max_tokens floor for the rest of the turn
+// after a pass was cut off by the output limit, and returns the floor.
+func raiseOutputBudgetFloor(stream *ActiveStream) int {
+	stream.mu.Lock()
+	defer stream.mu.Unlock()
+	stream.MaxOutputTokensRecoveryFloor = max(stream.MaxOutputTokensRecoveryFloor, nextMaxOutputTokensRecoveryFloor(stream.ProviderRequestMaxTokens))
+	return stream.MaxOutputTokensRecoveryFloor
+}
+
+// maxTruncatedToolRecoveries is how many passes in a row may be cut off inside a
+// tool call before the turn is given up. More than one is allowed because a
+// relay can enforce a limit below the one it was sent, and the model then needs
+// the reminder, not the larger budget, to get its call through.
+const maxTruncatedToolRecoveries = 3
+
+const truncatedToolCardError = "The model's output limit cut this edit off before it was complete. Nothing was written."
+
+// handleTruncatedToolRecovery tells the model that its tool call was cut off and
+// did not run, and starts another pass. It returns false once the turn has used
+// up its attempts.
+func (service *Service) handleTruncatedToolRecovery(stream *ActiveStream, conversationID string, turnSeq int64, requestID string, modelCallID string, providerPass int, truncated *modeladapter.TruncatedToolCall) (bool, error) {
+	if stream == nil || truncated == nil {
+		return false, nil
+	}
+	stream.mu.Lock()
+	stream.TruncatedToolRecoveries++
+	attempt := stream.TruncatedToolRecoveries
+	previousMaxTokens := stream.ProviderRequestMaxTokens
+	recoveryFloor := stream.MaxOutputTokensRecoveryFloor
+	stream.mu.Unlock()
+	if attempt > maxTruncatedToolRecoveries {
+		logger.Warnf("forwarder truncated tool call recovery exhausted request_id=%s pass=%d tool=%s max_tokens=%d",
+			strings.TrimSpace(requestID), providerPass, truncated.ToolName, previousMaxTokens)
+		return false, nil
+	}
+	reminder := newPromptContextReminder(promptContextSourceTruncatedToolRecovery, truncatedToolRecoveryText(truncated.ToolName))
+	if _, err := service.appendConversationEntries(stream, conversationID, []HistoryEntry{
+		newPromptContextEntry(turnSeq, requestID, reminder),
+	}); err != nil {
+		return true, err
+	}
+	logger.Infof("forwarder truncated tool call recovery request_id=%s pass=%d tool=%s attempt=%d/%d previous_max_tokens=%d recovery_floor=%d",
+		strings.TrimSpace(requestID), providerPass, truncated.ToolName, attempt, maxTruncatedToolRecoveries, previousMaxTokens, recoveryFloor)
+	if err := service.syncSummaryCarryForward(conversationID, requestID, modelCallID); err != nil {
+		return true, err
+	}
+	if err := service.publishCheckpoint(requestID, conversationID); err != nil {
+		return true, err
+	}
+	return true, service.requestProviderAction(stream, providerActionResume)
+}
+
+func truncatedToolRecoveryText(toolName string) string {
+	name := firstNonEmpty(strings.TrimSpace(toolName), "tool")
+	advice := "Split the work into several smaller calls."
+	switch name {
+	case "Write", "PatchEdit":
+		advice = "Send less text per call: Write the first part of the file, then add the remaining parts one at a time with PatchEdit."
+	case "Shell":
+		advice = "Use several shorter commands, and do not put large file contents into a command."
+	}
+	return "Your last " + name + " call reached the output token limit before its arguments were complete. It was NOT executed and changed nothing. Do not send the same oversized call again. " + advice
+}
+
+// closeTruncatedToolCard ends the edit card the client was already showing for a
+// call that was cut off. Nothing else would: the call has no result, so the card
+// would keep spinning. History is left alone, as the call never became part of it.
+func (service *Service) closeTruncatedToolCard(requestID string, modelCallID string, truncated *modeladapter.TruncatedToolCall) error {
+	if truncated == nil || truncated.CallID == "" || truncated.Path == "" {
+		return nil
+	}
+	card := buildCompletedEditToolCall(truncated.Path, buildEditErrorResult(truncated.Path, truncatedToolCardError))
+	return service.publishToolCallCompleted(requestID, truncated.CallID, modelCallID, card)
 }
 
 const subagentEmptyStopErrorText = "subagent returned empty response after tool result"

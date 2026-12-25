@@ -489,6 +489,11 @@ func (adapter *localDelegatedAgentAdapter) runProviderPass(ctx context.Context, 
 			}
 			return fmt.Errorf("delegated provider error")
 		case modeladapter.ModelEventKindTurnFinished:
+			if truncated := event.TruncatedToolCall; truncated != nil && len(invocations) == 0 {
+				// A pass without tool calls ends the worker as completed. This one
+				// did ask for a tool, so its text is not the worker's result.
+				return fmt.Errorf("delegated worker reached the output token limit inside a %s call", firstNonEmpty(truncated.ToolName, "tool"))
+			}
 			flushVisibleText(true)
 			// pass 结束时清空 reasoning 累加器（与父代理 actor.go:882 重置一致）。
 			reasoningBuilder.Reset()

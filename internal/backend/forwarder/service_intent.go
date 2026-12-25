@@ -404,6 +404,9 @@ func (service *Service) handleRunIntent(intent InboundIntent) error {
 	stream.ProviderThinkingCompletedCount = 0
 	stream.ProviderThinkingSuppressedCount = 0
 	stream.ProviderFinishReason = ""
+	stream.ProviderTruncatedToolCall = nil
+	stream.TruncatedToolRecoveries = 0
+	stream.MaxOutputTokensRecoveryFloor = 0
 	stream.ProviderUsage = turnUsageSnapshot{}
 	stream.ProviderToolQuarantine = nil
 	stream.ProviderPassToolNames = nil

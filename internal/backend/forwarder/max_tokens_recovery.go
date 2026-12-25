@@ -21,12 +21,14 @@ import (
 // maxTokensRecoveryAttempts 是单轮回合因 max_tokens 超限触发降级重试的次数上限。
 const maxTokensRecoveryAttempts = 2
 
-// maxTokensExceededLimitRe 从 "max_tokens (8192) exceeds limit (4096)" 解析中转站真实限制。
-// 兼容 "max_tokens ... limit (N)" 与 "limit: N" 两种常见格式。
-var maxTokensExceededLimitRe = regexp.MustCompile(`exceeds limit\s*\((\d+)\)`)
+// maxTokensExceededLimitRe reads the real limit out of a max_tokens refusal:
+//   - relays:   "max_tokens (8192) exceeds limit (4096)"
+//   - OpenAI:   "max_tokens is too large: 32768. This model supports at most 16384 completion tokens"
+//   - DeepSeek: "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"
+var maxTokensExceededLimitRe = regexp.MustCompile(`(?i)(?:exceeds limit\s*\(|supports at most\s+|valid range of max_tokens is\s*\[\s*\d+\s*,\s*)(\d+)`)
 
 // isMaxTokensExceededError 判断错误是否为 provider 返回的「max_tokens 超过中转站限制」400 错误。
-// 触发条件：HTTP 400 且错误体含 max_tokens + exceeds limit（或 code=max_tokens_too_large）。
+// 触发条件：HTTP 400 且错误体含 max_tokens + 已知的超限措辞（见 maxTokensExceededLimitRe，或 code=max_tokens_too_large）。
 func isMaxTokensExceededError(err error) bool {
 	if err == nil {
 		return false
@@ -38,7 +40,7 @@ func isMaxTokensExceededError(err error) bool {
 		}
 		message := strings.ToLower(httpErr.Message)
 		return strings.Contains(message, "max_tokens") &&
-			(strings.Contains(message, "exceeds limit") || strings.Contains(message, "max_tokens_too_large"))
+			(strings.Contains(message, "exceeds limit") || strings.Contains(message, "max_tokens_too_large") || maxTokensExceededLimitRe.MatchString(message))
 	}
 	// 兜底：错误链无法结构化提取 HTTPStatusError 时，按文本匹配（部分中转站包装层会丢失状态码）。
 	message := strings.ToLower(err.Error())

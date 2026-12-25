@@ -1,3 +1,23 @@
+## v1.0.64
+
+### Fixed
+
+- **Writing a larger file through a custom provider no longer ends the turn with "openai returned incomplete or malformed tool input for Write"**:
+  - Nothing was wrong with the connection. The app asked the provider for at most 4096 output tokens, and the model reached that limit in the middle of the file it was sending. The file's text counts as output, so any edit above that size was cut off.
+  - A model without its own limit in the model editor now gets the output limit the built-in catalog records for it (32768 for DeepSeek V4.1 Flash, for example). Before, this happened only when thinking was on. A limit you set yourself is still used as it is, and a model the catalog does not know still starts at 4096.
+  - If a tool call is cut off anyway, the turn goes on: the call is not run, its edit card is closed with an error, the model is told to send smaller pieces, and the rest of the turn runs with a limit of at least 32768. If three retries in a row are cut off as well, the turn ends with the "output limit reached" message instead of the one about a lost connection.
+  - This covers providers used through Chat Completions. The refusals OpenAI and DeepSeek send for a limit that is too high are now recognized too, and the request is repeated with the limit they name.
+  - Checked with automated tests that replay such a cut-off response. It has not been tried against a live provider yet.
+- **API keys on a Cursor account card say what an account can and cannot do**:
+  - Cursor lets only a desktop sign-in create API keys. An account signed in with a browser session, or added with a `crsr_` / `grok_` key, now gets that explanation instead of Cursor's raw error.
+  - For a browser-session account the dialog offers **Sign in & create key**, which opens the Cursor login and then creates the key.
+  - A failed key list is no longer shown as "No API keys on this account yet."
+
+### Added
+
+- **Use an existing API key** in the **Add account** menu and in the API keys dialog connects the account that owns a `grok_` or `crsr_` key. It creates no new key and opens no browser. A masked or shortened key is refused before it is sent.
+- **Sync models** in the API keys dialog syncs an account's models with its saved credentials, also when the account may not list its keys.
+
 ## v1.0.63
 
 ### Fixed
@@ -223,11 +243,11 @@
 
 > 名字里的 x64 / x32 / arm64 表示 CPU 架构，认准自己系统的类型下载即可。
 
-- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.63-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.63-windows-x64.zip`（绿色版）
-- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.63-windows-arm64-installer.exe` 或 `cursor-byok-1.0.63-windows-arm64.zip`
-- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.63-windows-x32-installer.exe` 或 `cursor-byok-1.0.63-windows-x32.zip`
-- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.63-macos-arm64.dmg` 或 `cursor-byok-1.0.63-macos-arm64.tar.gz`
-- **macOS Intel**：下载 `cursor-byok-1.0.63-macos-x64.dmg` 或 `cursor-byok-1.0.63-macos-x64.tar.gz`
-- **Linux 64 位**：下载 `cursor-byok-1.0.63-linux-x64.tar.gz`
+- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.64-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.64-windows-x64.zip`（绿色版）
+- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.64-windows-arm64-installer.exe` 或 `cursor-byok-1.0.64-windows-arm64.zip`
+- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.64-windows-x32-installer.exe` 或 `cursor-byok-1.0.64-windows-x32.zip`
+- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.64-macos-arm64.dmg` 或 `cursor-byok-1.0.64-macos-arm64.tar.gz`
+- **macOS Intel**：下载 `cursor-byok-1.0.64-macos-x64.dmg` 或 `cursor-byok-1.0.64-macos-x64.tar.gz`
+- **Linux 64 位**：下载 `cursor-byok-1.0.64-linux-x64.tar.gz`
 
 Windows 系统类型可在「设置 → 系统 → 关于 → 系统类型」查看；macOS 在「关于本机」查看芯片或处理器。

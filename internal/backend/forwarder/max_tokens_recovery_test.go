@@ -35,6 +35,18 @@ func TestMaxTokensRecoveryRecognizesProviderLimit(t *testing.T) {
 			wantLimit: 4096,
 		},
 		{
+			name:      "OpenAI wording",
+			err:       &modeladapter.HTTPStatusError{StatusCode: 400, Message: "max_tokens is too large: 32768. This model supports at most 16384 completion tokens, whereas you provided 32768."},
+			wantMatch: true,
+			wantLimit: 16384,
+		},
+		{
+			name:      "DeepSeek wording",
+			err:       &modeladapter.HTTPStatusError{StatusCode: 400, Message: "Invalid max_tokens value, the valid range of max_tokens is [1, 8192]"},
+			wantMatch: true,
+			wantLimit: 8192,
+		},
+		{
 			name:      "non 400",
 			err:       &modeladapter.HTTPStatusError{StatusCode: 500, Message: message},
 			wantMatch: false,

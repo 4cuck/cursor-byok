@@ -350,8 +350,21 @@ type ModelEvent struct {
 	ToolInvocation *runtimecore.ToolInvocation
 	// FinishReason 表示回合结束原因。
 	FinishReason string
+	// TruncatedToolCall is set on ModelEventKindTurnFinished when the output
+	// ended in the middle of a tool call's arguments. That call was never
+	// dispatched, so asking the model for it again cannot repeat a side effect.
+	TruncatedToolCall *TruncatedToolCall
 	// Err 表示 provider 错误。
 	Err error
+}
+
+// TruncatedToolCall identifies a tool call whose arguments were cut off.
+type TruncatedToolCall struct {
+	CallID   string
+	ToolName string
+	// Path is the target of an edit call, if it had arrived in full. It is only
+	// set once a partial edit card for the call has been sent to the client.
+	Path string
 }
 
 // CursorWebResultCallID accepts only terminal native web outcomes. An interaction

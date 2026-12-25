@@ -12,10 +12,10 @@ import (
 // 思考 token 计入 max_tokens（Anthropic/GLM 等思考模型语义）：协议安全默认值 4096 会被
 // 纯思考耗尽，产生 finish_reason=max_tokens 且零可见输出的回合。预算自适应遵循
 // 「证据优先、只按已知上限适应、不自由放大」：
-//   - 目录已覆盖的思考模型：仅当预算来自协议默认值（渠道未显式配置/未学习到限制）时，
-//     抬升到目录记载的最大输出；
+//   - 目录已覆盖的模型（不论是否思考，工具参数同样计入 max_tokens）：仅当预算来自协议
+//     默认值（渠道未显式配置/未学习到限制）时，抬升到目录记载的最大输出；
 //   - 渠道显式值（含 400 降级学习持久化值）是证据，优先于启发式，不被抬升越过；
-//   - max_output_tokens 截断恢复：一次性有界抬升，不做倍数放大。
+//   - max_output_tokens 截断恢复：本回合内有界抬升，不做倍数放大。
 
 func thinkingBudgetCompiled() CompiledConversation {
 	return CompiledConversation{Messages: []modeladapter.Message{
@@ -96,7 +96,7 @@ func TestResolveProviderOutputBudgetChannelValueBeatsThinkingLift(t *testing.T) 
 	}
 }
 
-func TestResolveProviderOutputBudgetNonThinkingUnchanged(t *testing.T) {
+func TestResolveProviderOutputBudgetWithoutThinking(t *testing.T) {
 	service := &Service{}
 	conversation := &ConversationFile{TokenDetailsMaxTokens: 1_000_000}
 	compiled := thinkingBudgetCompiled()
@@ -109,8 +109,11 @@ func TestResolveProviderOutputBudgetNonThinkingUnchanged(t *testing.T) {
 	}{
 		// 非思考模型无 effort：默认 4096，目录 k2.7 硬上限（4096）继续生效。
 		{name: "plain model keeps safe default", modelName: "kimi-k2.7", thinkingEffort: "", want: providerDefaultMaxOutputTokens},
-		// 显式 disabled 必须关闭思考抬升（用户主动关思考）。
-		{name: "disabled effort keeps safe default", modelName: "glm-5.3-flash", thinkingEffort: "disabled", want: providerDefaultMaxOutputTokens},
+		// The model that failed in the field: the catalog knows 32768 for it but
+		// does not flag it as thinking, so every Write past 4096 tokens was cut off.
+		{name: "covered model without thinking gets its catalog max", modelName: "deepseek-v4.1-flash-1214-abliterated", thinkingEffort: "", want: 32_768},
+		// Tool arguments need the budget with thinking turned off as well.
+		{name: "disabled effort gets the catalog max", modelName: "glm-5.3-flash", thinkingEffort: "disabled", want: 128_000},
 		// 目录硬上限对带 effort 的非目录思考模型同样压制
 		//（Neurons 等中转站对超限 max_tokens 直接 400 的保护不回归）。
 		{name: "catalog cap still clamps effort on non thinking model", modelName: "kimi-k2.7", thinkingEffort: "xhigh", want: 4_096},

@@ -961,6 +961,7 @@ func (service *Service) applyProviderModelEvent(stream *ActiveStream, event mode
 	case modeladapter.ModelEventKindTurnFinished:
 		stream.mu.Lock()
 		stream.ProviderFinishReason = strings.TrimSpace(event.FinishReason)
+		stream.ProviderTruncatedToolCall = event.TruncatedToolCall
 		stream.ProviderUsage = turnUsageSnapshot{
 			Provider:          event.Provider,
 			Model:             event.Model,
@@ -1048,6 +1049,7 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	accumulatedReasoningStatus := stream.ProviderAccumulatedReasoningStatus
 	accumulatedReasoningSummary := append([]byte(nil), stream.ProviderAccumulatedReasoningSummary...)
 	finishReason := stream.ProviderFinishReason
+	truncatedTool := stream.ProviderTruncatedToolCall
 	usage := stream.ProviderUsage
 	hadToolInvocation := stream.ToolInvocationCount > 0
 	inlineCursorTools := stream.CursorInlineToolTurn
@@ -1074,6 +1076,7 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 	stream.ProviderAccumulatedReasoningStatus = ""
 	stream.ProviderAccumulatedReasoningSummary = nil
 	stream.ProviderFinishReason = ""
+	stream.ProviderTruncatedToolCall = nil
 	stream.ProviderUsage = turnUsageSnapshot{}
 	stream.ProviderTerminalToolInvocation = false
 	stream.ToolInvocationCount = 0
@@ -1201,6 +1204,17 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 		service.setTurnPhase(stream, TurnPhaseFailed)
 		return service.failStream(stream, "unknown", payload.Err)
 	}
+	if truncatedTool != nil || isMaxOutputTokensTruncation(finishReason) {
+		raiseOutputBudgetFloor(stream)
+	}
+	if hadToolInvocation {
+		stream.mu.Lock()
+		stream.TruncatedToolRecoveries = 0
+		stream.mu.Unlock()
+	}
+	if err := service.closeTruncatedToolCard(requestID, modelCallID, truncatedTool); err != nil {
+		return service.failStreamIfNonTerminal(stream, "unknown", err)
+	}
 	if err := service.flushAssistantText(stream, conversationID, turnSeq, requestID, accumulatedText, accumulatedReasoning, accumulatedReasoningSignature, accumulatedReasoningSignatureSource, accumulatedReasoningItemID, accumulatedReasoningStatus, accumulatedReasoningSummary, !hadToolInvocation); err != nil {
 		return service.failStreamIfNonTerminal(stream, "unknown", err)
 	}
@@ -1297,6 +1311,21 @@ func (service *Service) handleProviderDoneEvent(stream *ActiveStream, payload *s
 			return service.failStreamIfNonTerminal(stream, "unknown", err)
 		}
 		return nil
+	}
+
+	// The output ended inside a tool call and no other tool ran. Unlike a cut-off
+	// answer this can go on after visible text: the text is complete, and only the
+	// call that follows it has to be made again.
+	if truncatedTool != nil && !hadToolInvocation {
+		handled, err := service.handleTruncatedToolRecovery(stream, conversationID, turnSeq, requestID, modelCallID, providerPass, truncatedTool)
+		if err != nil {
+			return service.failStreamIfNonTerminal(stream, "unknown", err)
+		}
+		if handled {
+			return nil
+		}
+		service.setTurnPhase(stream, TurnPhaseFailed)
+		return service.closeStreamWithOutputTruncation(stream, conversationID, turnSeq, requestID, usage, finishReason)
 	}
 
 	// max_output_tokens 截断恢复：provider 返回 200 但流式被输出预算截断（response.incomplete，

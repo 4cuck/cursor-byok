@@ -179,6 +179,10 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 	toolObjectArgs := make(map[int]map[string]any)
 	toolArgsShardModes := make(map[int]string)
 	lastToolIndex := -1
+	// openToolIndex is the tool call the stream touched last, with or without
+	// arguments. It is the only one an output limit can cut off.
+	openToolIndex := -1
+	var truncatedTool *TruncatedToolCall
 	finishPromotionLogged := false
 	effectiveFinishReason := func() string {
 		// 对齐 Responses 侧的终态提升逻辑：上游中转偶发在实际携带结构化
@@ -235,6 +239,7 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 			CacheReadPresent:  cacheReadPresent,
 			CacheWritePresent: cacheWritePresent,
 			FinishReason:      effectiveFinishReason(),
+			TruncatedToolCall: truncatedTool,
 		})
 	}
 	emitTextDelta := func(text string) error {
@@ -454,14 +459,37 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 		}
 		cacheWritePresent = true
 	}
-	// Only an explicit terminator confirms pending native tool calls. Valid JSON
-	// alone does not mean that the relay has finished sending argument shards.
-	flushConfirmedTools := func() error {
+	flushToolArgsTail := func() {
 		if tail := argsStripper.Flush(); tail != "" && lastToolIndex >= 0 {
 			if acc := tools[lastToolIndex]; acc != nil {
 				acc.Args.WriteString(tail)
 			}
 		}
+	}
+	// dropTruncatedTool takes the last tool call out of the response if its
+	// arguments were cut off. The call cannot run, but the response did end
+	// normally: reporting it as a lost connection would fail the turn, while
+	// the turn's TurnFinished event lets the caller ask for the call again.
+	dropTruncatedTool := func(reason string) bool {
+		flushToolArgsTail()
+		accumulator := tools[openToolIndex]
+		if accumulator == nil || !openAIToolArgsCutOff(accumulator.Args.String(), isOutputLimitFinishReason(reason)) {
+			return false
+		}
+		delete(tools, openToolIndex)
+		truncatedTool = &TruncatedToolCall{
+			CallID:   strings.TrimSpace(accumulator.CallID),
+			ToolName: strings.TrimSpace(accumulator.Name),
+			Path:     accumulator.LastEmittedPath,
+		}
+		logger.Warnf("openai chat stream ended inside a tool call model_call_id=%s tool=%s args_bytes=%d finish_reason=%q output_tokens=%d max_tokens=%d",
+			req.ModelCallID, truncatedTool.ToolName, accumulator.Args.Len(), reason, outputTokens, req.MaxTokens)
+		return true
+	}
+	// Only an explicit terminator confirms pending native tool calls. Valid JSON
+	// alone does not mean that the relay has finished sending argument shards.
+	flushConfirmedTools := func() error {
+		flushToolArgsTail()
 		for _, accumulator := range tools {
 			argsJSON, err := completedOpenAIToolArgsJSON(accumulator)
 			if err != nil {
@@ -527,6 +555,10 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 			}
 			if err := flushTurnFinished(); err != nil {
 				return fail(err)
+			}
+			if dropTruncatedTool("") {
+				finishReason = "length"
+				turnFinishedPending = true
 			}
 			if err := flushConfirmedTools(); err != nil {
 				return fail(err)
@@ -604,6 +636,7 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 				accumulator = &openAIToolAccumulator{}
 				tools[item.Index] = accumulator
 			}
+			openToolIndex = item.Index
 			if strings.TrimSpace(item.ID) != "" {
 				accumulator.CallID = namespaceToolCallID(req.ModelCallID, item.ID)
 			}
@@ -703,10 +736,15 @@ func (adapter *OpenAIAdapter) streamChatCompletions(ctx context.Context, req Str
 			if err := flushThinkingCompleted(); err != nil {
 				return fail(err)
 			}
+			// Set before the tools are flushed, so a failure there is logged
+			// with the reason the provider gave.
+			finishReason = strings.TrimSpace(*choice.FinishReason)
+			if dropTruncatedTool(finishReason) {
+				finishReason = "length"
+			}
 			if err := flushConfirmedTools(); err != nil {
 				return fail(err)
 			}
-			finishReason = strings.TrimSpace(*choice.FinishReason)
 			turnFinishedPending = true
 		}
 	}

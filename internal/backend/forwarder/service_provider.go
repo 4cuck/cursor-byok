@@ -92,6 +92,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	// 单个 provider pass。保留 Published 标记，避免工具调用后的重试 pass
 	// 再次创建 Cursor 思考块；新 turn 在 handleRunIntent 中统一清零。
 	stream.ProviderFinishReason = ""
+	stream.ProviderTruncatedToolCall = nil
 	stream.ProviderUsage = turnUsageSnapshot{}
 	stream.ToolInvocationCount = 0
 	modelCallID := stream.CurrentModelCallID
@@ -283,7 +284,6 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 	}
 	stream.mu.Lock()
 	recoveryFloor := stream.MaxOutputTokensRecoveryFloor
-	stream.MaxOutputTokensRecoveryFloor = 0
 	stream.mu.Unlock()
 	maxTokens, requestKnobs := service.resolveProviderOutputBudget(modelID, modelName, conversation, compiled, thinkingEffort, recoveryFloor)
 	stream.mu.Lock()
@@ -522,11 +522,13 @@ func (service *Service) resolveProviderOutputBudget(modelID string, modelName st
 	if catalogMax > 0 && catalogMax < requestMaxTokens {
 		requestMaxTokens = catalogMax
 	}
-	// 思考模型预算抬升：思考 token 计入 max_tokens，协议安全默认值 4096 会被纯思考
-	// 耗尽（finish_reason=max_tokens、零可见输出）。仅当预算来自协议默认值（渠道未
-	// 显式配置，也未因 400 学习到更小限制）时，把预算抬到目录记载的该模型最大输出——
-	// 抬升目标是已知目录上限，不是自由放大；渠道已有值是证据，优先于启发式。
-	if thinkingEnabled && !configuredFromChannel && catalogMax > 0 && requestMaxTokens < catalogMax {
+	// The protocol default (4096) is only a guess for models nothing is known
+	// about. When the channel sets no limit, and none was learned from a 400, use
+	// the output limit the catalog records for the model. This is not tied to
+	// thinking: a file sent through Write counts against max_tokens as well, and
+	// at 4096 the call is cut off in the middle of its arguments. A value from
+	// the channel is evidence and is never raised here.
+	if !configuredFromChannel && catalogMax > 0 && requestMaxTokens < catalogMax {
 		requestMaxTokens = catalogMax
 	}
 	// max_output_tokens 截断恢复的一次性有界抬升：截断证明原预算装不下本次输出

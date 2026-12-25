@@ -313,11 +313,19 @@ type ActiveStream struct {
 	// MaxTokensRecoveryAttempts 记录本回合因 max_tokens 超限触发降级重试的次数，
 	// 用于限制重试次数避免无限循环。
 	MaxTokensRecoveryAttempts int
-	// MaxOutputTokensRecoveryFloor 记录 max_output_tokens 截断恢复后，续写 pass 的
-	// max_tokens 下限。截断说明原预算装不下（思考+）可见输出，同预算重试必然复现截断；
-	// 由 handleMaxOutputTokensRecovery 设置（固定有界值，只抬不降、不随恢复次数放大），
-	// driveProvider 读取后即清零（一次性生效）。零值表示未触发恢复，沿用 catalog/配置预算。
+	// MaxOutputTokensRecoveryFloor is the lowest max_tokens the rest of this turn
+	// is sent with, set once a pass was cut off by the output limit. It is a fixed
+	// bounded value that never lowers the budget. It lasts for the whole turn:
+	// when it covered only the next pass, the one after that went back to the
+	// budget that had just proved too small and was cut off again. Zero means no
+	// pass was cut off, and the catalog or channel budget applies.
 	MaxOutputTokensRecoveryFloor int
+	// ProviderTruncatedToolCall is the tool call the current pass was cut off in,
+	// if any. It was never dispatched.
+	ProviderTruncatedToolCall *modeladapter.TruncatedToolCall
+	// TruncatedToolRecoveries counts the passes in a row that were cut off inside
+	// a tool call and ran no tool. See maxTruncatedToolRecoveries.
+	TruncatedToolRecoveries int
 	// ProviderRequestMaxTokens 记录最近一次 provider 请求解析后的 max_tokens，
 	// 供 max_output_tokens 截断恢复计算抬升下限（不低于上次预算）。
 	ProviderRequestMaxTokens int
