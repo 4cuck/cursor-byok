@@ -1084,6 +1084,7 @@ function cloneAccounts(items) {
     id: String(item?.id || ""),
     email: String(item?.email || ""),
     authIdHint: String(item?.authIdHint || "").slice(0, 12),
+    credentialType: String(item?.credentialType || ""),
     tags: Array.isArray(item?.tags) ? item.tags.map((tag) => String(tag)) : [],
     isCurrent: Boolean(item?.isCurrent),
     lastUsedAtUnixMs: Number(item?.lastUsedAtUnixMs || 0),
@@ -1119,6 +1120,7 @@ function upsertPreviewAccount(account) {
     id: String(account.id || `preview-${previewCursorAccounts.length + 1}`),
     email: String(account.email || ""),
     authIdHint: String(account.authIdHint || "").slice(0, 12),
+    credentialType: String(account.credentialType || ""),
     tags: Array.isArray(account.tags) ? account.tags.map((tag) => String(tag)) : [],
     isCurrent: Boolean(account.isCurrent),
     lastUsedAtUnixMs: Number(account.lastUsedAtUnixMs || Date.now()),
@@ -1546,8 +1548,13 @@ export const ImportCursorAccount = (request) => {
     return Promise.resolve(upsertPreviewAccount({ id: "preview-local", email: "local@preview.test", authIdHint: "local", isCurrent: previewCursorAccounts.every((item) => !item.isCurrent) }));
   }
   if (mode === "token") {
-    if (!String(request?.token || "").trim()) return Promise.reject(new Error("浏览器预览模式：未提供 Token"));
-    return Promise.resolve(upsertPreviewAccount({ id: "preview-token", email: "token@preview.test", authIdHint: "token", isCurrent: previewCursorAccounts.every((item) => !item.isCurrent) }));
+    const token = String(request?.token || "").trim();
+    if (!token) return Promise.reject(new Error("浏览器预览模式：未提供 Token"));
+    return Promise.resolve(upsertPreviewAccount({
+      id: "preview-token", email: "token@preview.test", authIdHint: "token",
+      credentialType: /^(?:crsr|grok)_/u.test(token) ? "api_key" : "oauth",
+      isCurrent: previewCursorAccounts.every((item) => !item.isCurrent),
+    }));
   }
   if (mode === "recovery_json") {
     if (!String(request?.jsonContent || "").trim()) return Promise.reject(new Error("浏览器预览模式：未提供恢复包"));
@@ -1697,6 +1704,7 @@ function previewApiKeysFor(accountID) {
 }
 export const ListCursorAccountApiKeys = (accountID) => {
   recordPreviewCall("ListCursorAccountApiKeys", [accountID]);
+  if (readPreviewTestPlan()?.cursorKeyListFailure) return Promise.reject(new Error("Key list unavailable"));
   return Promise.resolve({ accountId: String(accountID || ""), keys: [...previewApiKeysFor(accountID)] });
 };
 export const CreateCursorAccountApiKey = (request) => {
@@ -1727,6 +1735,7 @@ export const FetchCursorAccountModels = (accountID) => {
 };
 export const SyncCursorAccountModels = (request) => {
   recordPreviewCall("SyncCursorAccountModels", [request]);
+  if (readPreviewTestPlan()?.cursorModelSyncFailure) return Promise.reject(new Error("Model sync unavailable"));
   return Promise.resolve({
     accountId: request?.accountId || "",
     ownerLabel: "cursor_account1",

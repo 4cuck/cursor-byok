@@ -52,6 +52,8 @@ const ACCOUNT_ERROR_MESSAGES = new Map([
   ["config_save_failed", "Saving the model list failed. The configuration was rejected."],
   ["cursor_restore_failed", "The configuration saved, but restoring Cursor's official login failed. Restart Cursor and retry."],
   ["cursor_account_reinject_failed", "The configuration saved, but installing the selected Cursor account failed. Restart Cursor and retry."],
+  ["cursor_api_key_mint_requires_session", "Cursor requires interactive verification to issue a new key. To use models here without creating one, sync the saved account or import an existing API key."],
+  ["cursor_api_key_manage_requires_session", "This API key cannot list or create other keys. Choose Sync models to use the models it already has access to."],
   // Claude subscription accounts, from internal/claudeaccount and
   // internal/client/claude_account.go. A code is found by looking for its name
   // in the error text, so none of these may contain an earlier code of this

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"cursor/gen/aiserverv1"
+	"cursor/internal/cursoraccount"
 )
 
 // This file adds read + create support for a Cursor account's personal user API
@@ -35,6 +36,64 @@ const (
 	ApiKeyNameModeRandom = "random"
 	ApiKeyNameModeCustom = "custom"
 )
+
+// Cursor's DashboardService only lets a *desktop session* token manage user API
+// keys. The account's JWT "type" claim fully decides the outcome (verified live
+// against api2.cursor.sh), so we classify it up front and return a precise,
+// actionable reason instead of Cursor's confusing raw error — and skip a request
+// that is guaranteed to fail plus the pointless token refresh it would trigger:
+//
+//   - type=session (desktop IDE / in-app PKCE login): may list AND create keys.
+//   - type=web (browser cookie session, e.g. imported from WorkosCursorSessionToken):
+//     may LIST keys, but CreateUserApiKey is refused by an anti-abuse risk gate —
+//     HTTP 400 CREDENTIAL_MINT_RISK_REJECTED, "we could not run a security check
+//     in this browser". This is unrelated to the key-expiry dropdown change.
+//   - type=api_key_token (exchanged from a crsr_/grok_ key): refused for BOTH
+//     listing and creating — HTTP 403 ERROR_NOT_HIGH_ENOUGH_PERMISSIONS, "API key
+//     sessions cannot manage sessions, API keys or service accounts".
+//
+// Unknown / non-JWT tokens are allowed through so the live call stays the source
+// of truth. These codes are matched by name in the frontend errorContract.
+const (
+	errCodeMintRequiresSession   = "cursor_api_key_mint_requires_session"
+	errCodeManageRequiresSession = "cursor_api_key_manage_requires_session"
+)
+
+// apiKeyManageBlock reports, before any network call, why the account behind
+// authorization cannot manage its user API keys — or nil when it should be
+// allowed to try. When create is false the check is for listing, which a web
+// session is still permitted to do.
+func apiKeyManageBlock(authorization string, create bool) error {
+	switch cursoraccount.JWTTokenType(authorization) {
+	case "api_key_token":
+		return fmt.Errorf("%s: this account was imported from a crsr_/grok_ API key, and Cursor does not let API-key sessions list or create API keys. Sign in to this account with the in-app Cursor login (OAuth) to manage its API keys.", errCodeManageRequiresSession)
+	case "web":
+		if create {
+			return fmt.Errorf("%s: this account is signed in with a browser web session, which Cursor blocks from creating API keys (it requires an in-browser security check). Sign in to this account with the in-app Cursor login (a desktop session) and create the key again.", errCodeMintRequiresSession)
+		}
+	}
+	return nil
+}
+
+// mapCursorAPIKeyError upgrades Cursor's raw DashboardService rejection into the
+// same coded, actionable error apiKeyManageBlock uses, for the rare case the
+// token type could not be read up front but the server still refused. Anything
+// that does not match a known key-management refusal passes through unchanged.
+func mapCursorAPIKeyError(err error, create bool) error {
+	var rpc *cursorDashboardRPCError
+	if !errors.As(err, &rpc) || rpc == nil {
+		return err
+	}
+	detail := strings.ToLower(rpc.Title + " " + rpc.Detail)
+	switch {
+	case create && (rpc.AdditionalCode == "CREDENTIAL_MINT_RISK_REJECTED" ||
+		(rpc.ErrorEnum == "ERROR_BAD_REQUEST" && strings.Contains(detail, "security check"))):
+		return fmt.Errorf("%s: Cursor refused to create an API key for this account because its session failed an anti-abuse security check. This happens for browser web sessions; sign in to this account with the in-app Cursor login (a desktop session) and try again.", errCodeMintRequiresSession)
+	case rpc.ErrorEnum == "ERROR_NOT_HIGH_ENOUGH_PERMISSIONS" && strings.Contains(detail, "api key session"):
+		return fmt.Errorf("%s: Cursor does not let this account's session list or create API keys (API-key sessions are not allowed to). Sign in to this account with the in-app Cursor login (OAuth) to manage its API keys.", errCodeManageRequiresSession)
+	}
+	return err
+}
 
 // CursorAccountApiKey is the non-secret description of one user API key as the
 // dashboard lists it. MaskedKey is Cursor's own "crsr_...abcd" preview; the full
@@ -86,6 +145,9 @@ func (s *ProxyService) ListCursorAccountApiKeys(accountID string) (CursorAccount
 	if err != nil {
 		return CursorAccountApiKeyList{}, err
 	}
+	if block := apiKeyManageBlock(authorization, false); block != nil {
+		return CursorAccountApiKeyList{}, block
+	}
 
 	keys, err := fetchCursorAccountApiKeys(ctx, authorization)
 	if err != nil && resolvedID != "" && (errors.Is(err, errPlanAuthRejected) || s.cursorAccount.UsesAPIKey(resolvedID)) {
@@ -94,7 +156,7 @@ func (s *ProxyService) ListCursorAccountApiKeys(accountID string) (CursorAccount
 		}
 	}
 	if err != nil {
-		return CursorAccountApiKeyList{}, err
+		return CursorAccountApiKeyList{}, mapCursorAPIKeyError(err, false)
 	}
 	return CursorAccountApiKeyList{AccountID: resolvedID, Keys: keys}, nil
 }
@@ -130,6 +192,9 @@ func (s *ProxyService) CreateCursorAccountApiKey(req CreateCursorAccountApiKeyRe
 	if err != nil {
 		return CreateCursorAccountApiKeyResult{}, err
 	}
+	if block := apiKeyManageBlock(authorization, true); block != nil {
+		return CreateCursorAccountApiKeyResult{}, block
+	}
 
 	name := strings.TrimSpace(req.Name)
 	if mode == ApiKeyNameModeRandom {
@@ -146,7 +211,7 @@ func (s *ProxyService) CreateCursorAccountApiKey(req CreateCursorAccountApiKeyRe
 		}
 	}
 	if err != nil {
-		return CreateCursorAccountApiKeyResult{}, err
+		return CreateCursorAccountApiKeyResult{}, mapCursorAPIKeyError(err, true)
 	}
 
 	entry := synthesizeApiKeyEntry(name, created)

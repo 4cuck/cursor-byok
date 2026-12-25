@@ -70,8 +70,11 @@ type cursorDashboardRPCError struct {
 	ErrorEnum  string
 	Title      string
 	Detail     string
-	PaymentReq bool
-	AuthReject bool
+	// AdditionalCode is the ErrorDetails.additionalInfo["code"] string, e.g.
+	// "CREDENTIAL_MINT_RISK_REJECTED" on the API-key anti-abuse risk gate.
+	AdditionalCode string
+	PaymentReq     bool
+	AuthReject     bool
 }
 
 func (e *cursorDashboardRPCError) Error() string {
@@ -562,6 +565,9 @@ func parseCursorDashboardError(path string, statusCode int, raw []byte) *cursorD
 				if entry.Debug.Details.AdditionalInfo["prepaidAutoTopUpPaymentMethodRequired"] == "true" {
 					rpcErr.PaymentReq = true
 				}
+				if code := strings.TrimSpace(entry.Debug.Details.AdditionalInfo["code"]); code != "" && rpcErr.AdditionalCode == "" {
+					rpcErr.AdditionalCode = code
+				}
 				if decoded, ok := decodeBase64Any(entry.Value); ok {
 					errProto := &aiserverv1.ErrorDetails{}
 					if proto.Unmarshal(decoded, errProto) == nil {
@@ -577,6 +583,9 @@ func parseCursorDashboardError(path string, statusCode int, raw []byte) *cursorD
 							}
 							if custom.GetAdditionalInfo()["prepaidAutoTopUpPaymentMethodRequired"] == "true" {
 								rpcErr.PaymentReq = true
+							}
+							if code := strings.TrimSpace(custom.GetAdditionalInfo()["code"]); code != "" && rpcErr.AdditionalCode == "" {
+								rpcErr.AdditionalCode = code
 							}
 						}
 					}

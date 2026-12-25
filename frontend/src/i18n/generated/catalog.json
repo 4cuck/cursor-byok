@@ -617,7 +617,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1970,
+          "line": 1979,
           "column": 70
         }
       ]
@@ -1027,7 +1027,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1556,
+          "line": 1563,
           "column": 35
         }
       ]
@@ -2376,7 +2376,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1861,
+          "line": 1870,
           "column": 100
         }
       ]
@@ -4054,7 +4054,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1982,
+          "line": 1991,
           "column": 15
         }
       ]
@@ -6186,7 +6186,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1945,
+          "line": 1954,
           "column": 49
         }
       ]
@@ -8551,12 +8551,12 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1822,
+          "line": 1831,
           "column": 37
         },
         {
           "file": "src/services/browserBindings.js",
-          "line": 1836,
+          "line": 1845,
           "column": 37
         }
       ]
@@ -9505,7 +9505,7 @@
       "refs": [
         {
           "file": "src/utils/errorContract.js",
-          "line": 232,
+          "line": 234,
           "column": 23
         }
       ]
@@ -13888,7 +13888,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1915,
+          "line": 1924,
           "column": 35
         }
       ]
@@ -15417,7 +15417,7 @@
       "refs": [
         {
           "file": "src/utils/errorContract.js",
-          "line": 231,
+          "line": 233,
           "column": 23
         }
       ]
@@ -15720,7 +15720,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1893,
+          "line": 1902,
           "column": 49
         }
       ]
@@ -15797,8 +15797,8 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1549,
-          "column": 79
+          "line": 1552,
+          "column": 49
         }
       ]
     },
@@ -15910,7 +15910,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1971,
+          "line": 1980,
           "column": 61
         }
       ]
@@ -16613,7 +16613,7 @@
         },
         {
           "file": "src/utils/errorContract.js",
-          "line": 215,
+          "line": 217,
           "column": 91
         },
         {
@@ -16635,7 +16635,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1875,
+          "line": 1884,
           "column": 79
         }
       ]
@@ -17868,17 +17868,17 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1593,
-          "column": 49
-        },
-        {
-          "file": "src/services/browserBindings.js",
           "line": 1600,
           "column": 49
         },
         {
           "file": "src/services/browserBindings.js",
-          "line": 1779,
+          "line": 1607,
+          "column": 49
+        },
+        {
+          "file": "src/services/browserBindings.js",
+          "line": 1788,
           "column": 49
         }
       ]
@@ -17994,12 +17994,12 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1929,
+          "line": 1938,
           "column": 35
         },
         {
           "file": "src/services/browserBindings.js",
-          "line": 1956,
+          "line": 1965,
           "column": 48
         }
       ]
@@ -20270,17 +20270,17 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1579,
+          "line": 1586,
           "column": 37
         },
         {
           "file": "src/services/browserBindings.js",
-          "line": 1801,
+          "line": 1810,
           "column": 37
         },
         {
           "file": "src/services/browserBindings.js",
-          "line": 1961,
+          "line": 1970,
           "column": 78
         }
       ]
@@ -22943,7 +22943,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1985,
+          "line": 1994,
           "column": 26
         }
       ]
@@ -23114,7 +23114,7 @@
         },
         {
           "file": "src/utils/errorContract.js",
-          "line": 217,
+          "line": 219,
           "column": 100
         },
         {
@@ -23987,7 +23987,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1986,
+          "line": 1995,
           "column": 26
         },
         {
@@ -25151,7 +25151,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1553,
+          "line": 1560,
           "column": 85
         }
       ]

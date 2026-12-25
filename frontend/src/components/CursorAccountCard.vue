@@ -69,6 +69,26 @@ const loginSessionId = ref("");
 const loginTimer = ref(0);
 const importDialog = ref(null);
 const importValue = ref("");
+const importForms = {
+  api_key: {
+    title: "Use an existing API key",
+    help: "Paste your full grok_ or crsr_ key. This connects the account that owns the key; it does not create a new key or open a browser.",
+  },
+  token: {
+    title: "Import token",
+    help: "Paste a Cursor access token or a full crsr_ or grok_ API key. The input clears when you submit it.",
+  },
+  recovery_json: {
+    title: "Import recovery pack",
+    help: "Paste the recovery pack JSON. The input clears when you submit it.",
+  },
+};
+const importForm = computed(() => importForms[importDialog.value]);
+const invalidImportKey = computed(() => {
+  if (importDialog.value !== "api_key") return false;
+  const key = importValue.value.trim();
+  return key !== "" && (!/^(?:grok|crsr)_[^\s|]+$/u.test(key) || /\.{3}|…|\*/u.test(key));
+});
 const tagDialog = ref(null);
 const tagValue = ref("");
 const spendLimitDialog = ref(null);
@@ -79,13 +99,18 @@ const spendLimitMode = ref("disabled");
 const spendLimitAmount = ref("50");
 const spendLimitError = ref("");
 const apiKeysDialog = ref(null);
+const usesSavedApiKey = computed(() => apiKeysDialog.value?.credentialType === "api_key");
 const apiKeysLoading = ref(false);
-const apiKeys = ref([]);
+const apiKeys = ref(null);
 const apiKeysError = ref("");
 const apiKeyShowCreate = ref(false);
 const apiKeyNameMode = ref("random");
 const apiKeyCustomName = ref("");
 const apiKeyCreating = ref(false);
+// A browser web-session account cannot mint keys; reauthing drives the desktop
+// sign-in that upgrades it to a session token, then retries the create.
+const apiKeyReauthing = ref(false);
+const apiKeyNeedsReauth = ref(false);
 const createdApiKey = ref(null);
 const createdApiKeyCopied = ref(false);
 
@@ -594,26 +619,37 @@ async function confirmSpendLimit() {
 function clearApiKeysDialog() {
   apiKeysDialog.value = null;
   apiKeysLoading.value = false;
-  apiKeys.value = [];
+  apiKeys.value = null;
   apiKeysError.value = "";
   apiKeyShowCreate.value = false;
   apiKeyNameMode.value = "random";
   apiKeyCustomName.value = "";
   apiKeyCreating.value = false;
+  apiKeyReauthing.value = false;
+  apiKeyNeedsReauth.value = false;
   createdApiKey.value = null;
   createdApiKeyCopied.value = false;
 }
 
 async function openApiKeysDialog(account) {
   if (!account?.id || busy.value) return;
-  apiKeysDialog.value = account;
-  apiKeysError.value = "";
-  apiKeyShowCreate.value = false;
-  apiKeyNameMode.value = "random";
-  apiKeyCustomName.value = "";
-  createdApiKey.value = null;
-  createdApiKeyCopied.value = false;
-  await loadApiKeys(account);
+  clearApiKeysDialog();
+  // A fresh object also distinguishes reopening the same account while an old request finishes.
+  apiKeysDialog.value = { ...account };
+  if (!usesSavedApiKey.value) await loadApiKeys(apiKeysDialog.value);
+}
+
+function syncFromApiKeysDialog() {
+  const account = apiKeysDialog.value;
+  if (!account?.id || busy.value || apiKeyCreating.value || apiKeyReauthing.value) return;
+  clearApiKeysDialog();
+  return handleSyncModels(account, "merge");
+}
+
+function openExistingKeyImport() {
+  if (busy.value || apiKeyCreating.value || apiKeyReauthing.value) return;
+  clearApiKeysDialog();
+  return handleImport("api_key");
 }
 
 async function loadApiKeys(account) {
@@ -622,19 +658,21 @@ async function loadApiKeys(account) {
   apiKeysError.value = "";
   try {
     const result = await listCursorAccountApiKeys(account.id);
-    if (apiKeysDialog.value?.id !== account.id) return;
+    if (apiKeysDialog.value !== account) return;
     apiKeys.value = Array.isArray(result?.keys) ? result.keys : [];
   } catch (error) {
-    if (apiKeysDialog.value?.id !== account.id) return;
+    if (apiKeysDialog.value !== account) return;
+    apiKeys.value = null;
     apiKeysError.value = toUserErrorWithCause(error) || toUserError(error) || "Could not load API keys for this account.";
   } finally {
-    if (apiKeysDialog.value?.id === account.id) apiKeysLoading.value = false;
+    if (apiKeysDialog.value === account) apiKeysLoading.value = false;
   }
 }
 
 function toggleCreateApiKey() {
   apiKeyShowCreate.value = !apiKeyShowCreate.value;
   apiKeysError.value = "";
+  apiKeyNeedsReauth.value = false;
   if (!apiKeyShowCreate.value) apiKeyCustomName.value = "";
 }
 
@@ -649,13 +687,14 @@ async function confirmCreateApiKey() {
   }
   apiKeyCreating.value = true;
   apiKeysError.value = "";
+  apiKeyNeedsReauth.value = false;
   try {
     const result = await createCursorAccountApiKey({
       accountId: account.id,
       nameMode: mode,
       name: mode === "custom" ? apiKeyCustomName.value.trim() : "",
     });
-    if (apiKeysDialog.value?.id !== account.id) return;
+    if (apiKeysDialog.value !== account) return;
     createdApiKey.value = result || null;
     createdApiKeyCopied.value = false;
     apiKeyShowCreate.value = false;
@@ -663,11 +702,59 @@ async function confirmCreateApiKey() {
     message.success(`API key "${result?.name || "new key"}" created`);
     await loadApiKeys(account);
   } catch (error) {
-    if (apiKeysDialog.value?.id !== account.id) return;
-    apiKeysError.value = toUserErrorWithCause(error) || toUserError(error) || "Failed to create the API key.";
+    if (apiKeysDialog.value !== account) return;
+    // A browser web session is refused by Cursor's mint risk gate. Offer to
+    // upgrade the account to a desktop session token via sign-in, then retry.
+    const raw = `${error?.message || ""} ${error?.cause?.message || ""} ${error ?? ""}`;
+    apiKeyNeedsReauth.value = raw.includes("cursor_api_key_mint_requires_session");
+    apiKeysError.value = apiKeyNeedsReauth.value ? toUserError(error) : toUserErrorWithCause(error);
   } finally {
-    if (apiKeysDialog.value?.id === account.id) apiKeyCreating.value = false;
+    if (apiKeysDialog.value === account) apiKeyCreating.value = false;
   }
+}
+
+// Cursor refuses to mint API keys for a browser web session (type=web). Running
+// the normal desktop sign-in yields a session token for the SAME account (the
+// store matches it by authId), after which the create succeeds. We sign in, wait
+// for the browser approval, then retry the create for the same account id.
+async function reauthAndCreateApiKey() {
+  const account = apiKeysDialog.value;
+  if (!account?.id || apiKeyCreating.value || apiKeyReauthing.value) return;
+  apiKeyReauthing.value = true;
+  apiKeysError.value = "";
+  try {
+    const session = await beginCursorAccountLogin();
+    const sessionId = String(session?.sessionId || "");
+    if (!sessionId) throw new Error("Could not start Cursor sign-in.");
+    loginSessionId.value = sessionId;
+    await waitForCursorSignIn(sessionId);
+    loginSessionId.value = "";
+    if (apiKeysDialog.value !== account) return;
+    apiKeyNeedsReauth.value = false;
+    apiKeyShowCreate.value = true;
+    await confirmCreateApiKey();
+  } catch (error) {
+    loginSessionId.value = "";
+    if (apiKeysDialog.value !== account) return;
+    apiKeysError.value = toUserError(error) || "Sign-in failed. Try again.";
+  } finally {
+    if (apiKeysDialog.value === account) apiKeyReauthing.value = false;
+  }
+}
+
+// Polls the Cursor login session until the browser approval lands. Lighter than
+// pollLogin: no model sync or "account added" toast, since this is a re-auth of
+// an existing account, not a new import.
+async function waitForCursorSignIn(sessionId) {
+  for (let attempt = 0; attempt < 450; attempt += 1) {
+    const status = await getCursorAccountLoginStatus(sessionId);
+    if (status?.state === "signed_in") return;
+    if (status?.state === "error") throw new Error(status.error || "Sign-in failed.");
+    await new Promise((resolve) => {
+      loginTimer.value = window.setTimeout(resolve, 400);
+    });
+  }
+  throw new Error("Sign-in timed out. Try again.");
 }
 
 function copyCreatedApiKey() {
@@ -878,14 +965,14 @@ async function handleImport(mode) {
 
 async function confirmImport() {
   const mode = importDialog.value;
-  const value = importValue.value;
+  if (!mode || busy.value || invalidImportKey.value || !importValue.value.trim()) return;
+  const value = importValue.value.trim();
   importValue.value = "";
-  if (!mode) return;
   busy.value = true;
   try {
     let imported = null;
-    if (mode === "token") {
-      imported = await importCursorAccount({ mode, token: value });
+    if (mode === "api_key" || mode === "token") {
+      imported = await importCursorAccount({ mode: "token", token: value });
     } else {
       imported = await importCursorAccount({ mode: "recovery_json", jsonContent: value });
     }
@@ -895,11 +982,12 @@ async function confirmImport() {
       : await syncCursorAccountModels(imported, "merge");
     clearImportDialog();
     await afterAccountChanged();
-    if (synced.total > 0) {
+    if (synced.error) {
+      message.info("The import was saved, but models did not sync. Choose Sync models on the account card to retry.", { duration: 6000 });
+    } else if (synced.total > 0) {
       message.success(`Account imported (${synced.total} models synced)`);
     } else {
       message.success("Account imported");
-      if (synced.error) console.warn("cursor account model sync:", synced.error);
     }
   } catch (error) {
     clearImportDialog();
@@ -1079,6 +1167,7 @@ onBeforeUnmount(() => {
   clearImportDialog();
   clearTagDialog();
   clearSpendLimitDialog();
+  clearApiKeysDialog();
 });
 </script>
 
@@ -1133,6 +1222,14 @@ onBeforeUnmount(() => {
               </Button>
             </template>
             <template #items="{ close }">
+              <button
+                type="button"
+                class="menu-item"
+                role="menuitem"
+                @click="() => { close(); void openExistingKeyImport(); }"
+              >
+                <span class="icon-[mdi--key-outline]" /> Use an existing API key
+              </button>
               <button type="button" class="menu-item" role="menuitem" @click="() => { close(); void handleOAuthLogin(); }">
                 <span class="icon-[mdi--login]" /> Official OAuth sign-in
               </button>
@@ -1140,7 +1237,7 @@ onBeforeUnmount(() => {
                 <span class="icon-[mdi--download-outline]" /> Import from local Cursor
               </button>
               <button type="button" class="menu-item" role="menuitem" @click="() => { close(); void handleImport('token'); }">
-                <span class="icon-[mdi--key-outline]" /> Import token / API key
+                <span class="icon-[mdi--import]" /> Import access token
               </button>
               <button type="button" class="menu-item" role="menuitem" @click="() => { close(); void handleImport('recovery_json'); }">
                 <span class="icon-[mdi--file-restore-outline]" /> Import recovery pack
@@ -1428,24 +1525,59 @@ onBeforeUnmount(() => {
 
   <Teleport to="body">
     <div
-      v-if="importDialog"
+      v-if="importForm"
       class="fixed inset-0 z-[100000] flex items-center justify-center bg-black/50 p-4"
       @click.self="clearImportDialog"
     >
-      <div class="w-full max-w-[420px] rounded-[8px] border border-[#343434] bg-[#292929] p-5" role="dialog" aria-modal="true" :aria-label="importDialog === 'token' ? 'Import token' : 'Import recovery pack'">
-        <h3 class="mb-3 text-base font-medium text-white">{{ importDialog === "token" ? "Import token" : "Import recovery pack" }}</h3>
+      <div
+        class="w-full max-w-[420px] rounded-[8px] border border-[#343434] bg-[#292929] p-5"
+        role="dialog"
+        aria-modal="true"
+        :aria-label="importForm.title"
+      >
+        <h3 class="mb-3 text-base font-medium text-white">
+          {{ importForm.title }}
+        </h3>
         <p class="mb-3 text-sm text-[#a3a3a3]">
-          {{ importDialog === "token" ? "Paste a Cursor access token, or a crsr_ / grok_ user API key from the dashboard (it is exchanged for an IDE session and renewed automatically). Cleared from memory immediately after submitting." : "Paste the recovery pack JSON. Cleared from memory immediately after submitting." }}
+          {{ importForm.help }}
         </p>
+        <input
+          v-if="importDialog === 'api_key'"
+          v-model="importValue"
+          type="password"
+          aria-label="Existing API key"
+          :aria-invalid="invalidImportKey"
+          placeholder="grok_… or crsr_…"
+          autocomplete="off"
+          autocapitalize="none"
+          :spellcheck="false"
+          :disabled="busy"
+          class="mb-2 h-9 w-full rounded-[6px] border border-[#3f3f3f] bg-[#232323] px-3 text-sm text-[#e5e5e5] outline-none focus:border-[#10AD5D]"
+          @keyup.enter="confirmImport"
+        >
         <textarea
+          v-else
           v-model="importValue"
           class="mb-4 h-28 w-full rounded-[6px] border border-[#3f3f3f] bg-[#232323] p-2 text-sm text-[#e5e5e5] outline-none focus:border-[#10AD5D]"
           :placeholder="importDialog === 'token' ? 'eyJ..., crsr_..., or grok_...' : '{ }'"
           autocomplete="off"
         />
+        <p
+          v-if="invalidImportKey"
+          role="alert"
+          class="mb-2 text-xs text-[#fca5a5]"
+        >
+          Enter a full grok_ or crsr_ key, not a masked preview.
+        </p>
         <div class="flex justify-end gap-2">
           <Button variant="default" @click="clearImportDialog">Cancel</Button>
-          <Button variant="primary" :disabled="busy || !importValue.trim()" @click="confirmImport">Import</Button>
+          <Button
+            variant="primary"
+            :disabled="busy || !importValue.trim() || invalidImportKey"
+            @click="confirmImport"
+          >
+            Import
+          </Button>
         </div>
       </div>
     </div>
@@ -1647,7 +1779,54 @@ onBeforeUnmount(() => {
           {{ apiKeysError }}
         </div>
 
-        <div class="mb-3">
+        <div
+          v-if="!createdApiKey"
+          class="mb-3 rounded-[6px] border border-[#343434] bg-[#232323] p-3"
+        >
+          <p class="mb-2 text-xs text-[#c4c4c4]">
+            {{ usesSavedApiKey
+              ? "This account is already connected with an API key. It can sync models, but it cannot list or create other keys."
+              : "You can sync this account’s models with its saved credentials. No new API key is needed." }}
+          </p>
+          <div class="flex flex-wrap gap-2">
+            <Button
+              variant="default"
+              :disabled="busy || apiKeyCreating || apiKeyReauthing"
+              @click="syncFromApiKeysDialog"
+            >
+              Sync models
+            </Button>
+            <Button
+              variant="text"
+              :disabled="busy || apiKeyCreating || apiKeyReauthing"
+              @click="openExistingKeyImport"
+            >
+              Use an existing API key
+            </Button>
+          </div>
+        </div>
+
+        <div
+          v-if="apiKeyNeedsReauth"
+          class="mb-3 rounded-[6px] border border-[#3a341d] bg-[#2a2613] px-3 py-2.5 text-xs text-[#e8d9a0]"
+        >
+          <p class="mb-2 leading-4">
+            Sign in to
+            <span class="font-medium text-[#f5e9b8]">{{ apiKeysDialog?.email || "this account" }}</span>
+            in the browser that opens — use the same Cursor account — and the key is created automatically.
+          </p>
+          <div class="flex justify-end">
+            <Button variant="primary" :disabled="apiKeyReauthing" @click="reauthAndCreateApiKey">
+              <span v-if="apiKeyReauthing" class="icon-[mdi--loading] mr-1 animate-spin text-[12px]" />
+              {{ apiKeyReauthing ? "Waiting for sign-in…" : "Sign in & create key" }}
+            </Button>
+          </div>
+        </div>
+
+        <div
+          v-if="!usesSavedApiKey"
+          class="mb-3"
+        >
           <div class="mb-1.5 flex items-center justify-between">
             <span class="text-xs font-medium text-[#a3a3a3]">Keys on this account</span>
             <button type="button" class="flex items-center text-[11px] text-[#8a8a8a] transition-colors hover:text-white disabled:opacity-50" :disabled="apiKeysLoading" @click="loadApiKeys(apiKeysDialog)">
@@ -1658,10 +1837,16 @@ onBeforeUnmount(() => {
           <div v-if="apiKeysLoading" class="flex items-center gap-2 rounded-[6px] border border-[#343434] bg-[#232323] px-3 py-3 text-xs text-[#a3a3a3]">
             <span class="icon-[mdi--loading] animate-spin text-[14px]" /> Loading keys from Cursor…
           </div>
-          <div v-else-if="apiKeys.length === 0" class="rounded-[6px] border border-dashed border-[#3f3f3f] bg-[#232323] px-3 py-4 text-center text-xs text-[#8a8a8a]">
+          <div
+            v-else-if="apiKeys?.length === 0"
+            class="rounded-[6px] border border-dashed border-[#3f3f3f] bg-[#232323] px-3 py-4 text-center text-xs text-[#8a8a8a]"
+          >
             No API keys on this account yet.
           </div>
-          <ul v-else class="max-h-[220px] space-y-1.5 overflow-y-auto pr-0.5">
+          <ul
+            v-else-if="apiKeys?.length"
+            class="max-h-[220px] space-y-1.5 overflow-y-auto pr-0.5"
+          >
             <li
               v-for="key in apiKeys"
               :key="key.id || key.maskedKey || key.name"
@@ -1678,7 +1863,10 @@ onBeforeUnmount(() => {
           </ul>
         </div>
 
-        <div class="border-t border-[#343434] pt-3">
+        <div
+          v-if="!usesSavedApiKey"
+          class="border-t border-[#343434] pt-3"
+        >
           <div v-if="!apiKeyShowCreate" class="flex items-center justify-between gap-3">
             <p class="text-xs text-[#8a8a8a]">Create a new user API key for this account.</p>
             <Button variant="default" :disabled="apiKeysLoading" @click="toggleCreateApiKey">
@@ -1732,7 +1920,7 @@ onBeforeUnmount(() => {
               <Button variant="default" :disabled="apiKeyCreating" @click="toggleCreateApiKey">Cancel</Button>
               <Button
                 variant="primary"
-                :disabled="apiKeyCreating || (apiKeyNameMode === 'custom' && !apiKeyCustomName.trim())"
+                :disabled="apiKeyCreating || apiKeyReauthing || (apiKeyNameMode === 'custom' && !apiKeyCustomName.trim())"
                 @click="confirmCreateApiKey"
               >
                 <span v-if="apiKeyCreating" class="icon-[mdi--loading] mr-1 animate-spin text-[12px]" />

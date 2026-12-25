@@ -164,6 +164,28 @@ test("redacts Anthropic keys and Claude subscription tokens from technical text"
   assert.match(error.technicalMessage, /sk-ant-\[redacted\]/);
 });
 
+test("turns Cursor API-key management codes into their own sentences", () => {
+  const mint = normalizeClientError(new Error(
+    "cursor_api_key_mint_requires_session: this account is signed in with a browser web session, which Cursor blocks from creating API keys (it requires an in-browser security check). Sign in to this account with the in-app Cursor login (a desktop session) and create the key again.",
+  ), { operation: "CreateCursorAccountApiKey" });
+  assert.equal(mint.code, "cursor_api_key_mint_requires_session");
+  assert.equal(mint.kind, "account");
+  assert.equal(mint.disposition, "blocked");
+  assert.equal(
+    mint.userMessage,
+    "Cursor requires interactive verification to issue a new key. To use models here without creating one, sync the saved account or import an existing API key.",
+  );
+
+  const manage = normalizeClientError(new Error(
+    "cursor_api_key_manage_requires_session: this account was imported from a crsr_/grok_ API key, and Cursor does not let API-key sessions list or create API keys.",
+  ), { operation: "ListCursorAccountApiKeys" });
+  assert.equal(manage.code, "cursor_api_key_manage_requires_session");
+  assert.equal(
+    manage.userMessage,
+    "This API key cannot list or create other keys. Choose Sync models to use the models it already has access to.",
+  );
+});
+
 test("maps backend model catalog auth failure via HTTP status in text", () => {
   const error = normalizeClientError(new Error(
     "模型列表鉴权失败（HTTP 401），请检查访问密钥是否有效、是否有模型列表权限",
