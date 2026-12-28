@@ -11,6 +11,7 @@ import (
 	"cursor/gen/agentv1"
 	modeladapter "cursor/internal/backend/agent/model"
 	promptengine "cursor/internal/backend/agent/prompt"
+	"cursor/internal/logger"
 	"google.golang.org/protobuf/encoding/protojson"
 )
 
@@ -751,7 +752,18 @@ func contextProjectionImportedPrehistory(entries []HistoryEntry) (*contextProjec
 		messages = append(messages, message)
 	}
 	if err := validateDelegatedMessageStructure(messages); err != nil {
-		return nil, fmt.Errorf("invalid imported prehistory: %w", err)
+		if !isOrphanImportedPrehistoryError(err) {
+			return nil, fmt.Errorf("invalid imported prehistory: %w", err)
+		}
+		// Earlier imports or truncated blob hydration can leave a leading or
+		// mismatched role="tool" message in turn_seq=0 prehistory. Normalize
+		// out orphan tool results and re-validate so existing conversations
+		// can still compact instead of failing every turn permanently.
+		logger.Warnf("forwarder imported prehistory contains orphan tool result; normalizing for context projection: %v", err)
+		normalized := normalizeReplayMessageSequence(messages)
+		if normErr := validateDelegatedMessageStructure(normalized); normErr != nil {
+			return nil, fmt.Errorf("invalid imported prehistory: %w", normErr)
+		}
 	}
 	prehistoryConversation := &ConversationFile{Entries: append([]HistoryEntry(nil), importedEntries...)}
 	replayMessages, err := NewHistoryProjector().ProjectPromptReplay(prehistoryConversation)
@@ -769,6 +781,15 @@ func contextProjectionImportedPrehistory(entries []HistoryEntry) (*contextProjec
 		ReplayCount:     clampInt64ToInt32(int64(len(replayMessages))),
 		EstimatedTokens: estimateModelMessagesTokens(replayMessages),
 	}, nil
+}
+
+func isOrphanImportedPrehistoryError(err error) bool {
+	if err == nil {
+		return false
+	}
+	reason := strings.TrimSpace(err.Error())
+	return strings.HasPrefix(reason, "orphan delegated tool result ") ||
+		strings.Contains(reason, "does not match its assistant batch")
 }
 
 func summarizeContextProjectionReplay(messages []modeladapter.Message) compactedTurnSummary {

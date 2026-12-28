@@ -1,3 +1,16 @@
+## v1.0.65
+
+### Fixed
+
+- **A Cursor account billing or plan refusal no longer wipes the conversation's saved checkpoint or makes the context meter jump past 100%**:
+  - Refusals such as `"Pay your unpaid invoice at cursor.com/dashboard/billing to resume requests."`, Free-tier model prompts (`"Switch to an included model to continue"`), closed accounts, and timeouts are now recognized as account/plan refusals instead of bad checkpoints.
+  - The saved upstream checkpoint is kept intact instead of being deleted, and the account is put into cooldown so the turn fails over cleanly to the next healthy Cursor account in the pool. Previously, deleting the checkpoint caused Cursor's Context Usage popover to fall back to estimating the full uncompacted local `context.json` (which could jump from e.g. ~512K to >5M tokens / >500%).
+- **An orphan tool result in imported conversation history no longer bricks `"continue"` permanently**:
+  - Replay normalization (`normalizeReplayMessageSequence`) now drops orphan `role="tool"` messages that have no matching preceding assistant tool call, matching how dangling assistant tool calls were already trimmed.
+  - Context projection for imported prehistory (`turn_seq=0`) now normalizes and summarizes already-saved histories containing an orphan tool result instead of failing every turn with `invalid imported prehistory: orphan delegated tool result`.
+- **Fatal internal turn failures no longer leave Cursor looping on "Reconnecting..."**:
+  - Terminal RunSSE failures that hit the default `unknown`/`panic`/internal path now return a structured `ErrorDetails` payload with `IsRetryable: false` (matching `provider_error`), so Cursor stops immediately and shows the error instead of classifying bare `connect.CodeUnknown` as a `RetriableError` and replaying the failed turn repeatedly.
+
 ## v1.0.64
 
 ### Fixed
@@ -243,11 +256,11 @@
 
 > 名字里的 x64 / x32 / arm64 表示 CPU 架构，认准自己系统的类型下载即可。
 
-- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.64-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.64-windows-x64.zip`（绿色版）
-- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.64-windows-arm64-installer.exe` 或 `cursor-byok-1.0.64-windows-arm64.zip`
-- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.64-windows-x32-installer.exe` 或 `cursor-byok-1.0.64-windows-x32.zip`
-- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.64-macos-arm64.dmg` 或 `cursor-byok-1.0.64-macos-arm64.tar.gz`
-- **macOS Intel**：下载 `cursor-byok-1.0.64-macos-x64.dmg` 或 `cursor-byok-1.0.64-macos-x64.tar.gz`
-- **Linux 64 位**：下载 `cursor-byok-1.0.64-linux-x64.tar.gz`
+- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.65-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.65-windows-x64.zip`（绿色版）
+- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.65-windows-arm64-installer.exe` 或 `cursor-byok-1.0.65-windows-arm64.zip`
+- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.65-windows-x32-installer.exe` 或 `cursor-byok-1.0.65-windows-x32.zip`
+- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.65-macos-arm64.dmg` 或 `cursor-byok-1.0.65-macos-arm64.tar.gz`
+- **macOS Intel**：下载 `cursor-byok-1.0.65-macos-x64.dmg` 或 `cursor-byok-1.0.65-macos-x64.tar.gz`
+- **Linux 64 位**：下载 `cursor-byok-1.0.65-linux-x64.tar.gz`
 
 Windows 系统类型可在「设置 → 系统 → 关于 → 系统类型」查看；macOS 在「关于本机」查看芯片或处理器。

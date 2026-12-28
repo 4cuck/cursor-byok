@@ -290,6 +290,12 @@ func TestCursorAccountShouldResetSavedState(t *testing.T) {
 		{name: "server unavailable", err: refused(`{"error":{"code":"unavailable","message":"try again"}}`), want: false},
 		{name: "content safety refusal", err: refused("The provider refused to serve this request based on the content"), want: false},
 		{name: "invalid registry params", err: refused(`Invalid parameters for registry model: "grok-4.7"`), want: false},
+		{name: "unpaid invoice billing refusal", err: refused("Pay your unpaid invoice at [cursor.com/dashboard/billing](https://cursor.com/dashboard/billing) to resume requests."), want: false},
+		{name: "free tier model refusal", err: refused("Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue."), want: false},
+		{name: "account closed refusal", err: refused("ERROR_ACCOUNT_CLOSED: account is closed"), want: false},
+		{name: "suspicious usage refusal", err: refused("ERROR_SUSPICIOUS_USAGE_BLOCKED: suspicious activity"), want: false},
+		{name: "provider error refusal", err: refused("ERROR_PROVIDER_ERROR: upstream model returned an error"), want: false},
+		{name: "timeout refusal", err: refused("ERROR_TIMEOUT: request timed out"), want: false},
 	}
 	for _, tc := range cases {
 		if got := cursorAccountShouldResetSavedState(tc.err); got != tc.want {
@@ -687,4 +693,93 @@ func TestCursorAccountGatewayReplaysOnlyBeforeVisibleOutput(t *testing.T) {
 			t.Fatalf("text = %q streams = %d refreshes = %d", text, len(backend.recorded()), dir.refreshCount())
 		}
 	})
+}
+
+type perAccountPoolDirectory struct {
+	poolLockDirectory
+	tokens map[string]string
+}
+
+func (dir perAccountPoolDirectory) AuthorizationFor(_ context.Context, accountID string) (string, error) {
+	if tok := dir.tokens[accountID]; tok != "" {
+		return tok, nil
+	}
+	return dir.Authorization(context.Background())
+}
+
+func TestCursorAccountGatewayPreservesCheckpointAndFailsOverOnUnpaidInvoice(t *testing.T) {
+	const (
+		conversationID = "conv-unpaid-invoice-checkpoint"
+		acctUnpaid     = "acct-unpaid"
+		acctHealthy    = "acct-healthy"
+		modelID        = "gemini-4-hydrogen"
+	)
+	t.Cleanup(func() {
+		ClearCursorAccountState(conversationID)
+		ClearAllCursorAccountExhausted("")
+	})
+	ClearAllCursorAccountExhausted("")
+	cursorAccountRememberState(conversationID, &agentv1.ConversationStateStructure{
+		Turns: [][]byte{[]byte("turn-before-billing-refusal")},
+		TokenDetails: &agentv1.ConversationTokenDetails{
+			UsedTokens: 512_096,
+			MaxTokens:  1_000_000,
+		},
+	})
+
+	backend := startCursorAccountTestBackend(t, func(stream int, w http.ResponseWriter, flusher http.Flusher) {
+		if stream == 1 {
+			writeCursorAgentEnd(w, `{"error":{"code":"failed_precondition","message":"Error","details":[{"type":"aiserver.v1.ErrorDetails","debug":{"details":{"title":"Billing","detail":"Pay your unpaid invoice at [cursor.com/dashboard/billing](https://cursor.com/dashboard/billing) to resume requests."}}}]}}`)
+			flusher.Flush()
+			return
+		}
+		writeCursorAgentText(w, "continued cleanly")
+		writeCursorAgentTurnEnded(w)
+		flusher.Flush()
+	})
+
+	auth := perAccountPoolDirectory{
+		poolLockDirectory: poolLockDirectory{
+			lockDirectory: lockDirectory{
+				current: acctUnpaid,
+				locked:  map[string]bool{},
+			},
+			candidates: []string{acctUnpaid, acctHealthy},
+		},
+		tokens: map[string]string{
+			acctUnpaid:  "Bearer unpaid-token",
+			acctHealthy: "Bearer healthy-token",
+		},
+	}
+
+	text, err := streamCursorAccountText(newCursorAccountGateway(auth), StreamRequest{
+		ModelID:                     "cursor_account:" + modelID,
+		ProviderModelID:             modelID,
+		CursorAccountID:             acctUnpaid,
+		ConversationID:              conversationID,
+		ResolvedContextWindowTokens: 1_000_000,
+		Messages:                    []Message{{Role: "user", Content: "continue"}},
+	})
+	if err != nil {
+		t.Fatalf("Stream() error = %v, want failover to healthy account", err)
+	}
+	if text != "continued cleanly" {
+		t.Fatalf("text = %q, want %q", text, "continued cleanly")
+	}
+	if !HasCursorAccountState(conversationID) {
+		t.Fatal("saved checkpoint was cleared by an unpaid invoice billing refusal")
+	}
+	if !CursorAccountModelExhausted(acctUnpaid, modelID) {
+		t.Fatal("unpaid-invoice account was not put into cooldown")
+	}
+	streams := backend.recorded()
+	if len(streams) != 2 {
+		t.Fatalf("streams = %d, want 2 (unpaid refusal + failover without checkpoint reset retry)", len(streams))
+	}
+	if streams[0].authorization != "Bearer unpaid-token" || streams[1].authorization != "Bearer healthy-token" {
+		t.Fatalf("authorizations = [%q, %q], want unpaid then healthy", streams[0].authorization, streams[1].authorization)
+	}
+	if turns := streams[1].run.GetRunRequest().GetConversationState().GetTurns(); len(turns) != 1 || string(turns[0]) != "turn-before-billing-refusal" {
+		t.Fatalf("failover stream lost saved checkpoint turns: %v", turns)
+	}
 }

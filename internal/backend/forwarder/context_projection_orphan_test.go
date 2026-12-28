@@ -6,7 +6,10 @@ package forwarder
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+
+	modeladapter "cursor/internal/backend/agent/model"
 )
 
 func TestIsHistoricalInterruptedToolChainAcceptsOrphanToolResult(t *testing.T) {
@@ -89,5 +92,99 @@ func TestBuildContextProjectionSummaryPlanToleratesHistoricalOrphanToolResult(t 
 	}
 	if len(plan.CompactedTurns) == 0 {
 		t.Fatal("projection plan compacted no turns")
+	}
+}
+
+func TestNormalizeReplayMessageSequenceDropsOrphanToolResults(t *testing.T) {
+	t.Parallel()
+
+	input := []modeladapter.Message{
+		{Role: "tool", ToolCallID: "0_tool_orphan_leading", Name: "Edit", Content: `{"success":{}}`},
+		{Role: "user", Content: "root request"},
+		{Role: "tool", ToolCallID: "0_tool_orphan_mid", Name: "Read", Content: "dangling result"},
+		{
+			Role: "assistant",
+			ToolCalls: []modeladapter.ToolCallDescriptor{{
+				ID:       "1_tool_valid",
+				Type:     "function",
+				Function: modeladapter.ToolCallFunctionShape{Name: "Read", Arguments: `{"path":"a.go"}`},
+			}},
+		},
+		{Role: "tool", ToolCallID: "1_tool_valid", Name: "Read", Content: "valid result"},
+		{Role: "tool", ToolCallID: "1_tool_mismatched", Name: "Read", Content: "wrong id"},
+		{Role: "assistant", Content: "done"},
+	}
+
+	got := normalizeReplayMessageSequence(input)
+	if err := validateDelegatedMessageStructure(got); err != nil {
+		t.Fatalf("normalizeReplayMessageSequence() produced structurally invalid sequence: %v", err)
+	}
+	if len(got) != 4 {
+		t.Fatalf("len(got) = %d, want 4 (user, assistant tool_call, valid tool result, assistant text): %#v", len(got), got)
+	}
+	if got[0].Role != "user" || got[1].Role != "assistant" || got[2].Role != "tool" || got[2].ToolCallID != "1_tool_valid" || got[3].Role != "assistant" {
+		t.Fatalf("unexpected normalized sequence: %#v", got)
+	}
+}
+
+// TestBuildContextProjectionSummaryPlanToleratesOrphanToolInImportedPrehistory
+// reproduces an existing context.json whose turn_seq=0 imported prehistory starts
+// with an orphan role="tool" entry (left behind by an older import). Compaction
+// must normalize and summarize the prehistory instead of failing every turn.
+func TestBuildContextProjectionSummaryPlanToleratesOrphanToolInImportedPrehistory(t *testing.T) {
+	conversation := testConversation(nil)
+	importedEntries := []HistoryEntry{
+		testModelMessageEntry(t, 0, "", modeladapter.Message{
+			Role:       "tool",
+			ToolCallID: "0_tool_e540853a-26f2-4db2-b374-a00be9083",
+			Name:       "Edit",
+			Content:    `{"success":{"linesAdded":31}}`,
+		}),
+		testModelMessageEntry(t, 0, "", modeladapter.Message{Role: "user", Content: "imported root question"}),
+		testModelMessageEntry(t, 0, "", modeladapter.Message{
+			Role: "assistant",
+			ToolCalls: []modeladapter.ToolCallDescriptor{{
+				ID:       "1_tool_valid",
+				Type:     "function",
+				Function: modeladapter.ToolCallFunctionShape{Name: "Read", Arguments: `{"path":"main.go"}`},
+			}},
+		}),
+		testModelMessageEntry(t, 0, "", modeladapter.Message{
+			Role:       "tool",
+			ToolCallID: "1_tool_valid",
+			Name:       "Read",
+			Content:    "valid imported read result",
+		}),
+		testModelMessageEntry(t, 0, "", modeladapter.Message{Role: "assistant", Content: "imported answer"}),
+	}
+	entries := append([]HistoryEntry(nil), importedEntries...)
+	for turn := int64(1); turn <= 6; turn++ {
+		requestID := fmt.Sprintf("request-%d", turn)
+		entries = append(entries,
+			testUserMessageEntry(t, turn, requestID, fmt.Sprintf("question %d", turn)),
+			newAssistantTextEntry(turn, requestID, fmt.Sprintf("answer %d", turn), "", ""),
+		)
+	}
+	appendEntriesInPlace(conversation, entries)
+	conversation.CurrentTurnSeq = 6
+	conversation.CurrentRequestID = "request-6"
+
+	plan, err := buildContextProjectionSummaryPlan(conversation, "model-a", nil, 150_000, 160_000, 10_000)
+	if err != nil {
+		t.Fatalf("buildContextProjectionSummaryPlan() error = %v (imported orphan tool result must not poison the conversation)", err)
+	}
+	if plan == nil {
+		t.Fatal("buildContextProjectionSummaryPlan() = nil, want projection plan")
+	}
+	if plan.ProjectionSummaryStartEntrySeq != conversation.Entries[0].Seq {
+		t.Fatalf("summary start seq = %d, want %d", plan.ProjectionSummaryStartEntrySeq, conversation.Entries[0].Seq)
+	}
+	messages, err := NewService(t.TempDir(), nilResolver{}).buildCompactionSummaryMessages(newPendingCompaction(plan))
+	if err != nil {
+		t.Fatalf("buildCompactionSummaryMessages() error = %v", err)
+	}
+	text := contextProjectionMessageText(messages)
+	if !strings.Contains(text, "imported root question") || !strings.Contains(text, "valid imported read result") {
+		t.Fatalf("summary missed valid imported prehistory entries: %s", text)
 	}
 }

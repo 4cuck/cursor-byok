@@ -23,6 +23,12 @@ func TestCursorAccountQuotaRefusalTextMatchesUsageLimitAndOfficialCodes(t *testi
 		"ERROR_API_KEY_RATE_LIMIT: API key rate limit exceeded",
 		"ERROR_FREE_USER_RATE_LIMIT_EXCEEDED",
 		"ERROR_USAGE_PRICING_REQUIRED",
+		"ERROR_USAGE_PRICING_REQUIRED_CHANGEABLE",
+		"ERROR_ACCOUNT_CLOSED: account closed",
+		"ERROR_SUSPICIOUS_USAGE_BLOCKED: blocked",
+		"cursor refused the model call: Pay your unpaid invoice at [cursor.com/dashboard/billing](https://cursor.com/dashboard/billing) to resume requests.",
+		"cursor refused the model call: Free includes Grok 4.7, Grok 4.6, and Auto with fixed settings. Switch to an included model to continue.",
+		"cursor refused the model call: Upgrade your plan to access this model.",
 	}
 	for _, text := range covered {
 		if !CursorAccountQuotaRefusalText(text) {

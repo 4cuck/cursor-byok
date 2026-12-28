@@ -442,14 +442,14 @@ func cursorAccountAuthRejected(err error) bool {
 }
 
 // cursorAccountShouldResetSavedState reports whether a refused turn points at
-// the saved checkpoint. Cancellation, sign-in, plan access, rate limits and
-// transport failures do not, and clearing the checkpoint for them would only
+// the saved checkpoint. Cancellation, sign-in, billing, plan access, rate limits
+// and transport failures do not, and clearing the checkpoint for them would only
 // lose context.
 func cursorAccountShouldResetSavedState(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 		return false
 	}
-	if cursorAccountAuthRejected(err) || cursorAccountDeviceLimited(err) || cursorAccountNeedsDataRetentionConsent(err) {
+	if cursorAccountAuthRejected(err) || cursorAccountDeviceLimited(err) || cursorAccountNeedsDataRetentionConsent(err) || cursorAccountRefusesModelText(err.Error()) {
 		return false
 	}
 	var appendErr *cursorAccountAppendError
@@ -466,6 +466,20 @@ func cursorAccountShouldResetSavedState(err error) bool {
 		"resource_exhausted",
 		"usage limit",
 		"quota",
+		"unpaid invoice",
+		"dashboard/billing",
+		"billing",
+		"invoice",
+		"payment",
+		"subscription",
+		"free includes",
+		"switch to an included model",
+		"upgrade your plan",
+		"error_provider_error",
+		"error_network_error",
+		"error_timeout",
+		"timed out",
+		"timeout",
 		"unavailable",
 		"overloaded",
 		"invalid parameters for registry model",

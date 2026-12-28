@@ -1329,7 +1329,14 @@ func trimReplayDanglingAssistantToolCalls(messages []modeladapter.Message) []mod
 	trimmed := make([]modeladapter.Message, 0, len(messages))
 	for index := 0; index < len(messages); index++ {
 		message := cloneReplayModelMessage(messages[index])
-		if strings.TrimSpace(message.Role) != "assistant" || len(message.ToolCalls) == 0 {
+		role := strings.TrimSpace(message.Role)
+		if role == "tool" {
+			// Any tool result encountered outside a preceding assistant tool-call
+			// batch is an orphan (e.g. from truncated/gapped imported prehistory)
+			// and must be dropped so replay and compaction stay structurally valid.
+			continue
+		}
+		if role != "assistant" || len(message.ToolCalls) == 0 {
 			trimmed = append(trimmed, message)
 			continue
 		}

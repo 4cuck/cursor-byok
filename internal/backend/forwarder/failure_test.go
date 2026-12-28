@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 
+	"connectrpc.com/connect"
+
+	"cursor/gen/aiserverv1"
 	"cursor/internal/apperror"
 )
 
@@ -134,5 +137,97 @@ func TestCancelDoesNotOverrideCompletedStream(t *testing.T) {
 	}
 	if len(events) != 1 || !events[0].End || events[0].TerminalErrorCode != "" {
 		t.Fatalf("terminal events = %#v, want only the completed event", events)
+	}
+}
+
+func TestBuildTerminalStreamErrorMarksFatalFailuresNonRetryable(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		event     StreamEvent
+		wantCode  connect.Code
+		wantError aiserverv1.ErrorDetails_Error
+	}{
+		{
+			name: "unknown internal terminal error is non-retryable",
+			event: StreamEvent{
+				End:                  true,
+				TerminalErrorCode:    "unknown",
+				TerminalErrorMessage: "服务发生异常，请重试或导出诊断信息",
+				TerminalAppErrorCode: string(apperror.CodeInternal),
+				TerminalDisposition:  string(apperror.DispositionFatal),
+			},
+			wantCode:  connect.CodeInternal,
+			wantError: aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE,
+		},
+		{
+			name: "panic terminal error is non-retryable",
+			event: StreamEvent{
+				End:                  true,
+				TerminalErrorCode:    "panic",
+				TerminalErrorMessage: "unexpected panic",
+			},
+			wantCode:  connect.CodeInternal,
+			wantError: aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE,
+		},
+		{
+			name: "compaction overflow terminal error is non-retryable",
+			event: StreamEvent{
+				End:                  true,
+				TerminalErrorCode:    compactionOverflowTerminalCode,
+				TerminalErrorMessage: "context still too large",
+			},
+			wantCode:  connect.CodeInvalidArgument,
+			wantError: aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE,
+		},
+		{
+			name: "provider terminal error stays non-retryable",
+			event: StreamEvent{
+				End:                  true,
+				TerminalErrorCode:    "provider_error",
+				TerminalErrorMessage: "upstream refused",
+			},
+			wantCode:  connect.CodeUnavailable,
+			wantError: aiserverv1.ErrorDetails_ERROR_PROVIDER_ERROR,
+		},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			err := buildTerminalStreamError(tc.event)
+			if err == nil {
+				t.Fatal("buildTerminalStreamError() = nil, want error")
+			}
+			var connectErr *connect.Error
+			if !errors.As(err, &connectErr) {
+				t.Fatalf("error type = %T, want *connect.Error", err)
+			}
+			if connectErr.Code() != tc.wantCode {
+				t.Fatalf("connect code = %s, want %s", connectErr.Code(), tc.wantCode)
+			}
+			if len(connectErr.Details()) == 0 {
+				t.Fatal("missing ErrorDetails detail; bare Connect errors make Cursor loop on Reconnecting")
+			}
+			rawDetail, detailErr := connectErr.Details()[0].Value()
+			if detailErr != nil {
+				t.Fatalf("decode ErrorDetails: %v", detailErr)
+			}
+			details, ok := rawDetail.(*aiserverv1.ErrorDetails)
+			if !ok {
+				t.Fatalf("detail type = %T, want *aiserverv1.ErrorDetails", rawDetail)
+			}
+			if details.GetError() != tc.wantError {
+				t.Fatalf("ErrorDetails.Error = %s, want %s", details.GetError(), tc.wantError)
+			}
+			if details.GetDetails() == nil || details.GetDetails().IsRetryable == nil {
+				t.Fatalf("ErrorDetails.Details.IsRetryable is nil; must explicitly be false")
+			}
+			if details.GetDetails().GetIsRetryable() {
+				t.Fatalf("ErrorDetails.Details.IsRetryable = true, want false")
+			}
+		})
 	}
 }

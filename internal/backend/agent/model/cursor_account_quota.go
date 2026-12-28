@@ -188,8 +188,12 @@ func CursorAccountQuotaRefusalText(text string) bool {
 		"error_openai_rate_limit_exceeded",
 		"error_generic_rate_limit_exceeded",
 		"error_rate_limited",
+		"error_rate_limited_changeable",
 		"error_pro_user_only",
 		"error_usage_pricing_required",
+		"error_usage_pricing_required_changeable",
+		"error_account_closed",
+		"error_suspicious_usage_blocked",
 		// CustomErrorDetails prose markers:
 		"usage limit",
 		"usage_limit",
@@ -200,7 +204,15 @@ func CursorAccountQuotaRefusalText(text string) bool {
 		"spend limit",
 		"not included in your plan",
 		"not available on your plan",
+		"upgrade your plan",
 		"requires a paid",
+		"requires a pro",
+		"free includes",
+		"switch to an included model",
+		"unpaid invoice",
+		"dashboard/billing",
+		"payment required",
+		"past due",
 	} {
 		if strings.Contains(lower, marker) {
 			return true
@@ -222,7 +234,9 @@ func cursorAccountRefusesModelText(text string) bool {
 		"do not have access",
 		"don't have access",
 		"error_model_blocked",
+		"error_model_no_longer_supported",
 		"error_max_mode_required",
+		"error_unsupported_region",
 		"model is not available",
 		"model not available",
 	} {

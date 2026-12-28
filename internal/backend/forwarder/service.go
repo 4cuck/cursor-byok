@@ -1189,11 +1189,15 @@ func buildTerminalStreamError(event StreamEvent) error {
 	case "failed_precondition":
 		return connect.NewError(connect.CodeFailedPrecondition, errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
 	case compactionOverflowTerminalCode:
-		return buildRunSSECustomError(connect.CodeInvalidArgument, "Context Too Large After Compaction", errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
+		return buildRunSSENonRetryableCustomError(connect.CodeInvalidArgument, "Context Too Large After Compaction", errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
 	case "provider_error":
 		return buildRunSSEProviderError(errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
 	default:
-		return connect.NewError(connect.CodeUnknown, errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
+		// Terminal stream failures are already persisted and finalized; returning a
+		// bare connect.CodeUnknown makes Cursor wrap the response in RetriableError
+		// and loop on "Reconnecting...". Emit a structured non-retryable error so
+		// the IDE stops immediately and surfaces the failure.
+		return buildRunSSENonRetryableCustomError(connect.CodeInternal, "Server Error", errors.New(strings.TrimSpace(event.TerminalErrorMessage)))
 	}
 }
 
@@ -1206,29 +1210,30 @@ func buildRunSSEProviderError(cause error) error {
 		cause,
 		aiserverv1.ErrorDetails_ERROR_PROVIDER_ERROR,
 		false,
+		false,
 	)
 }
 
 // buildRunSSECustomError 构造带有 CustomErrorDetails 的 RunSSE 结构化错误。
 func buildRunSSECustomError(code connect.Code, title string, cause error) error {
-	return buildRunSSEStructuredErrorWithDetail(code, title, "", cause, aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE, false)
+	return buildRunSSEStructuredErrorWithDetail(code, title, "", cause, aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE, false, true)
+}
+
+// buildRunSSENonRetryableCustomError constructs a terminal RunSSE error with
+// IsRetryable=false so Cursor does not automatically replay the failed turn.
+func buildRunSSENonRetryableCustomError(code connect.Code, title string, cause error) error {
+	return buildRunSSEStructuredErrorWithDetail(code, title, "", cause, aiserverv1.ErrorDetails_ERROR_CUSTOM_MESSAGE, false, false)
 }
 
 // buildRunSSEStructuredError 统一构造带有 ErrorDetails 的 Connect endstream 错误。
-func buildRunSSEStructuredErrorWithDetail(code connect.Code, title string, detailText string, cause error, errorKind aiserverv1.ErrorDetails_Error, expected bool) error {
-	if cause == nil {
+func buildRunSSEStructuredErrorWithDetail(code connect.Code, title string, detailText string, cause error, errorKind aiserverv1.ErrorDetails_Error, expected bool, isRetryable bool) error {
+	if cause == nil || strings.TrimSpace(cause.Error()) == "" {
 		cause = fmt.Errorf("unknown RunSSE error")
 	}
 	trimmedDetail := strings.TrimSpace(detailText)
 	if trimmedDetail == "" {
 		trimmedDetail = cause.Error()
 	}
-	// Provider failures are already persisted and published as a terminal
-	// stream event. Marking only those details retryable makes Cursor wrap the
-	// response in RetriableError and replay the same request, which presents as
-	// a disconnected stream and can duplicate provider work. Preserve the
-	// existing retry metadata for non-provider RunSSE errors.
-	isRetryable := errorKind != aiserverv1.ErrorDetails_ERROR_PROVIDER_ERROR
 	allowUnsafeCommandLinks := true
 	showRequestID := true
 	shouldShowImmediateError := false
