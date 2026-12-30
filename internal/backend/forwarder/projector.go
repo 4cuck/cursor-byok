@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"google.golang.org/protobuf/encoding/protojson"
 	"google.golang.org/protobuf/proto"
@@ -16,14 +17,43 @@ import (
 	promptengine "cursor/internal/backend/agent/prompt"
 )
 
-const projectedConversationMaxTokens = 64000
+const (
+	projectedConversationMaxTokens = 64000
+	projectorMaxCachedTurns        = 1024
+)
 
 var (
 	markdownInlineLinkPattern = regexp.MustCompile(`(!?\[[^\]\r\n]*\])\((?:<([^>\r\n]+)>|([^\s)\r\n]+))((?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'|\([^\)\r\n]*\)))?)\)`)
 	managedCanvasSourcePath   = regexp.MustCompile(`(?i)(?:^|/)\.cursor/projects/[^/]+/canvases/([^/]+)\.canvas\.tsx$`)
 )
 
+type projectorTurnCacheKey struct {
+	conversationID string
+	turnSeq        int64
+	entryCount     int
+	firstSeq       int64
+	lastSeq        int64
+	payloadBytes   int64
+	staleLimit     int
+}
+
+type cachedCheckpointTurnBlobs struct {
+	turnID []byte
+	blobs  []CheckpointBlob
+}
+
+type checkpointProjectionOptions struct {
+	MaxRootMessagesBytes int
+	RecentBlobTurns      int
+}
+
 type HistoryProjector struct {
+	mu                 sync.Mutex
+	staleLimitProvider func() int
+	replayTurnCache    map[projectorTurnCacheKey][]modeladapter.Message
+	replayTurnOrder    []projectorTurnCacheKey
+	blobTurnCache      map[projectorTurnCacheKey]cachedCheckpointTurnBlobs
+	blobTurnOrder      []projectorTurnCacheKey
 }
 
 type CheckpointBlob struct {
@@ -73,7 +103,134 @@ func (graph *checkpointBlobGraph) list() []CheckpointBlob {
 
 // NewHistoryProjector 创建 history 投影器。
 func NewHistoryProjector() *HistoryProjector {
-	return &HistoryProjector{}
+	return &HistoryProjector{
+		replayTurnCache: make(map[projectorTurnCacheKey][]modeladapter.Message),
+		blobTurnCache:   make(map[projectorTurnCacheKey]cachedCheckpointTurnBlobs),
+	}
+}
+
+// SetStaleToolResultLimitProvider configures a hot-reloadable byte limit for
+// aggressive historical tool-result truncation (0 = default 4 KiB, <0 = disabled).
+func (projector *HistoryProjector) SetStaleToolResultLimitProvider(provider func() int) {
+	if projector == nil {
+		return
+	}
+	projector.mu.Lock()
+	projector.staleLimitProvider = provider
+	projector.mu.Unlock()
+}
+
+func (projector *HistoryProjector) effectiveStaleToolResultLimit() int {
+	if projector == nil {
+		return staleToolResultReplayLimit
+	}
+	projector.mu.Lock()
+	provider := projector.staleLimitProvider
+	projector.mu.Unlock()
+	if provider == nil {
+		return staleToolResultReplayLimit
+	}
+	limit := provider()
+	if limit == 0 {
+		return staleToolResultReplayLimit
+	}
+	return limit
+}
+
+func makeProjectorTurnCacheKey(conversationID string, turnSeq int64, entries []HistoryEntry, staleLimit int) (projectorTurnCacheKey, bool) {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" || turnSeq <= 0 || len(entries) == 0 {
+		return projectorTurnCacheKey{}, false
+	}
+	firstSeq := entries[0].Seq
+	lastSeq := entries[len(entries)-1].Seq
+	if firstSeq <= 0 || lastSeq <= 0 {
+		return projectorTurnCacheKey{}, false
+	}
+	var payloadBytes int64
+	for _, entry := range entries {
+		payloadBytes += int64(len(entry.Payload))
+	}
+	return projectorTurnCacheKey{
+		conversationID: conversationID,
+		turnSeq:        turnSeq,
+		entryCount:     len(entries),
+		firstSeq:       firstSeq,
+		lastSeq:        lastSeq,
+		payloadBytes:   payloadBytes,
+		staleLimit:     staleLimit,
+	}, true
+}
+
+func (projector *HistoryProjector) getCachedReplayTurn(key projectorTurnCacheKey) ([]modeladapter.Message, bool) {
+	if projector == nil {
+		return nil, false
+	}
+	projector.mu.Lock()
+	defer projector.mu.Unlock()
+	cached, ok := projector.replayTurnCache[key]
+	if !ok {
+		return nil, false
+	}
+	out := make([]modeladapter.Message, len(cached))
+	for i, msg := range cached {
+		out[i] = cloneReplayModelMessage(msg)
+	}
+	return out, true
+}
+
+func (projector *HistoryProjector) putCachedReplayTurn(key projectorTurnCacheKey, messages []modeladapter.Message) {
+	if projector == nil {
+		return
+	}
+	copied := make([]modeladapter.Message, len(messages))
+	for i, msg := range messages {
+		copied[i] = cloneReplayModelMessage(msg)
+	}
+	projector.mu.Lock()
+	defer projector.mu.Unlock()
+	if projector.replayTurnCache == nil {
+		projector.replayTurnCache = make(map[projectorTurnCacheKey][]modeladapter.Message)
+	}
+	if _, exists := projector.replayTurnCache[key]; !exists {
+		projector.replayTurnOrder = append(projector.replayTurnOrder, key)
+	}
+	projector.replayTurnCache[key] = copied
+	for len(projector.replayTurnOrder) > projectorMaxCachedTurns {
+		oldest := projector.replayTurnOrder[0]
+		projector.replayTurnOrder = projector.replayTurnOrder[1:]
+		delete(projector.replayTurnCache, oldest)
+	}
+}
+
+func (projector *HistoryProjector) getCachedBlobTurn(key projectorTurnCacheKey) (cachedCheckpointTurnBlobs, bool) {
+	if projector == nil {
+		return cachedCheckpointTurnBlobs{}, false
+	}
+	projector.mu.Lock()
+	defer projector.mu.Unlock()
+	cached, ok := projector.blobTurnCache[key]
+	return cached, ok
+}
+
+func (projector *HistoryProjector) putCachedBlobTurn(key projectorTurnCacheKey, item cachedCheckpointTurnBlobs) {
+	if projector == nil {
+		return
+	}
+	projector.mu.Lock()
+	defer projector.mu.Unlock()
+	if projector.blobTurnCache == nil {
+		projector.blobTurnCache = make(map[projectorTurnCacheKey]cachedCheckpointTurnBlobs)
+	}
+	if _, exists := projector.blobTurnCache[key]; !exists {
+		projector.blobTurnOrder = append(projector.blobTurnOrder, key)
+	}
+	projector.blobTurnCache[key] = item
+	for len(projector.blobTurnOrder) > projectorMaxCachedTurns {
+		oldest := projector.blobTurnOrder[0]
+		projector.blobTurnOrder = projector.blobTurnOrder[1:]
+		delete(projector.blobTurnCache, oldest)
+	}
 }
 
 // ProjectPromptReplay 把 conversation history 还原为 provider 可消费的消息列表。
@@ -81,26 +238,210 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 	if conversation == nil {
 		return nil, nil
 	}
+	rawMessages, err := projector.projectPromptReplayRaw(conversation, replayablePromptProjectionEntries(conversation.Entries))
+	if err != nil {
+		return nil, err
+	}
+	return normalizeReplayMessageSequence(rawMessages), nil
+}
+
+// ProjectPromptReplayWithStableCount projects replay messages and computes the
+// stable prefix count (all turns < currentTurnSeq) in a single pass without
+// cloning the conversation or decoding historical entries twice.
+func (projector *HistoryProjector) ProjectPromptReplayWithStableCount(conversation *ConversationFile, currentTurnSeq int64) ([]modeladapter.Message, int, error) {
+	if conversation == nil {
+		return nil, 0, nil
+	}
 	entries := replayablePromptProjectionEntries(conversation.Entries)
+	if len(entries) == 0 {
+		return nil, 0, nil
+	}
+	if currentTurnSeq <= 0 {
+		rawMessages, err := projector.projectPromptReplayRaw(conversation, entries)
+		if err != nil {
+			return nil, 0, err
+		}
+		return normalizeReplayMessageSequence(rawMessages), 0, nil
+	}
+	prefixEntries := make([]HistoryEntry, 0, len(entries))
+	tailEntries := make([]HistoryEntry, 0, 16)
+	hasInterleavedPrefixAfterTail := false
+	seenTail := false
+	for _, entry := range entries {
+		if entry.TurnSeq > 0 && entry.TurnSeq >= currentTurnSeq {
+			seenTail = true
+			tailEntries = append(tailEntries, entry)
+		} else {
+			if seenTail {
+				hasInterleavedPrefixAfterTail = true
+			}
+			prefixEntries = append(prefixEntries, entry)
+		}
+	}
+	if hasInterleavedPrefixAfterTail {
+		// Rare edge case (e.g. turn_seq=0 summary after higher turn): preserve exact semantics.
+		allRaw, err := projector.projectPromptReplayRaw(conversation, entries)
+		if err != nil {
+			return nil, 0, err
+		}
+		prefixRaw, err := projector.projectPromptReplayRaw(conversation, prefixEntries)
+		if err != nil {
+			return nil, 0, err
+		}
+		return normalizeReplayMessageSequence(allRaw), len(normalizeReplayMessageSequence(prefixRaw)), nil
+	}
+	prefixRaw, err := projector.projectPromptReplayRaw(conversation, prefixEntries)
+	if err != nil {
+		return nil, 0, err
+	}
+	stableNormalized := normalizeReplayMessageSequence(prefixRaw)
+	stableCount := len(stableNormalized)
+	if len(tailEntries) == 0 {
+		return stableNormalized, stableCount, nil
+	}
+	tailRaw, err := projector.projectPromptReplayRaw(conversation, tailEntries)
+	if err != nil {
+		return nil, 0, err
+	}
+	combined := make([]modeladapter.Message, 0, len(prefixRaw)+len(tailRaw))
+	combined = append(combined, prefixRaw...)
+	combined = append(combined, tailRaw...)
+	return normalizeReplayMessageSequence(combined), stableCount, nil
+}
+
+func (projector *HistoryProjector) projectPromptReplayRaw(conversation *ConversationFile, entries []HistoryEntry) ([]modeladapter.Message, error) {
+	if conversation == nil || len(entries) == 0 {
+		return nil, nil
+	}
+	staleLimit := projector.effectiveStaleToolResultLimit()
+	currentTurnSeq := conversation.NextTurnSeq - 1
 	messages := make([]modeladapter.Message, 0, len(entries)*2)
 	seenToolCalls := make(map[string]struct{})
 	openToolCalls := make(map[string]struct{})
 	toolCallMessageIndexes := make(map[string]int)
+
+	for start := 0; start < len(entries); {
+		turnSeq := entries[start].TurnSeq
+		end := start + 1
+		if turnSeq > 0 {
+			for end < len(entries) && entries[end].TurnSeq == turnSeq {
+				end++
+			}
+		}
+		run := entries[start:end]
+		historicalTurn := currentTurnSeq > 0 && turnSeq > 0 && turnSeq < currentTurnSeq
+		if historicalTurn && len(openToolCalls) == 0 {
+			if key, ok := makeProjectorTurnCacheKey(conversation.ConversationID, turnSeq, run, staleLimit); ok {
+				if cached, hit := projector.getCachedReplayTurn(key); hit {
+					messages = append(messages, cached...)
+					start = end
+					continue
+				}
+				turnMsgs, selfContained, err := projectReplayEntriesRange(conversation, run, staleLimit, seenToolCalls, openToolCalls, toolCallMessageIndexes, len(messages))
+				if err != nil {
+					return nil, err
+				}
+				if selfContained {
+					projector.putCachedReplayTurn(key, turnMsgs)
+				}
+				messages = append(messages, turnMsgs...)
+				start = end
+				continue
+			}
+		}
+		if err := projectReplayEntriesInto(conversation, run, staleLimit, &messages, seenToolCalls, openToolCalls, toolCallMessageIndexes); err != nil {
+			return nil, err
+		}
+		start = end
+	}
+	return messages, nil
+}
+
+func projectReplayEntriesRange(
+	conversation *ConversationFile,
+	run []HistoryEntry,
+	staleLimit int,
+	outerSeen map[string]struct{},
+	outerOpen map[string]struct{},
+	outerIndexes map[string]int,
+	baseMsgOffset int,
+) ([]modeladapter.Message, bool, error) {
+	localSeen := make(map[string]struct{}, len(run))
+	localOpen := make(map[string]struct{})
+	localIndexes := make(map[string]int, len(run))
+	localMsgs := make([]modeladapter.Message, 0, len(run)*2)
+	referencedOuter := false
+	for _, entry := range run {
+		if strings.TrimSpace(entry.Kind) == "tool_result" {
+			var probe struct {
+				ToolCallID string `json:"tool_call_id"`
+			}
+			if json.Unmarshal(entry.Payload, &probe) == nil {
+				id := strings.TrimSpace(probe.ToolCallID)
+				if id != "" {
+					if _, inLocal := localSeen[id]; !inLocal {
+						if _, inOuter := outerSeen[id]; inOuter {
+							referencedOuter = true
+							break
+						}
+					}
+				}
+			}
+		} else if strings.TrimSpace(entry.Kind) == "tool_call" {
+			if id := strings.TrimSpace(entry.ToolCallID); id != "" {
+				localSeen[id] = struct{}{}
+			}
+		}
+	}
+	if referencedOuter {
+		// Fall back to projecting directly against outer maps (cross-turn tool call).
+		temp := make([]modeladapter.Message, 0, len(run)*2)
+		// Preserve exact cross-turn behavior using outer state.
+		if err := projectReplayEntriesInto(conversation, run, staleLimit, &temp, outerSeen, outerOpen, outerIndexes); err != nil {
+			return nil, false, err
+		}
+		return temp, false, nil
+	}
+	clear(localSeen)
+	if err := projectReplayEntriesInto(conversation, run, staleLimit, &localMsgs, localSeen, localOpen, localIndexes); err != nil {
+		return nil, false, err
+	}
+	for id := range localSeen {
+		outerSeen[id] = struct{}{}
+	}
+	for id := range localOpen {
+		outerOpen[id] = struct{}{}
+	}
+	for id, idx := range localIndexes {
+		outerIndexes[id] = baseMsgOffset + idx
+	}
+	return localMsgs, len(localOpen) == 0, nil
+}
+
+func projectReplayEntriesInto(
+	conversation *ConversationFile,
+	entries []HistoryEntry,
+	staleLimit int,
+	messages *[]modeladapter.Message,
+	seenToolCalls map[string]struct{},
+	openToolCalls map[string]struct{},
+	toolCallMessageIndexes map[string]int,
+) error {
 	for _, entry := range entries {
 		switch strings.TrimSpace(entry.Kind) {
 		case "model_message":
 			var payload modelMessageEntryPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("decode model_message entry: %w", err)
+				return fmt.Errorf("decode model_message entry: %w", err)
 			}
 			message := cloneReplayModelMessage(payload.Message)
 			if strings.TrimSpace(message.Role) != "" {
-				messages = append(messages, message)
+				*messages = append(*messages, message)
 			}
 		case "compaction_summary", "compacted_summary", "context_projection_summary":
 			summary, ok := decodeCompactionSummaryEntry(entry)
 			if ok {
-				messages = append(messages, modeladapter.Message{
+				*messages = append(*messages, modeladapter.Message{
 					Role:    "user",
 					Content: "<conversation_summary>\n" + summary + "\n</conversation_summary>",
 				})
@@ -108,24 +449,24 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 		case "user_message":
 			userMessage := &agentv1.UserMessage{}
 			if err := protojson.Unmarshal(entry.Payload, userMessage); err != nil {
-				return nil, fmt.Errorf("decode user_message entry: %w", err)
+				return fmt.Errorf("decode user_message entry: %w", err)
 			}
 			message, ok := promptengine.BuildUserMessageReplayMessage(userMessage)
 			if ok {
-				messages = append(messages, toModelMessage(message))
+				*messages = append(*messages, toModelMessage(message))
 			}
 		case "request_context":
 			requestContext := &agentv1.RequestContext{}
 			if err := protojson.Unmarshal(entry.Payload, requestContext); err != nil {
-				return nil, fmt.Errorf("decode request_context entry: %w", err)
+				return fmt.Errorf("decode request_context entry: %w", err)
 			}
 			for _, replay := range promptengine.BuildRequestContextReplayMessages(requestContext) {
-				messages = append(messages, toModelMessage(replay))
+				*messages = append(*messages, toModelMessage(replay))
 			}
 		case "prompt_context":
 			var payload promptContextEntryPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("decode prompt_context entry: %w", err)
+				return fmt.Errorf("decode prompt_context entry: %w", err)
 			}
 			context := normalizePromptContextMessage(PromptContextMessage{
 				Source:      payload.Source,
@@ -137,12 +478,12 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				Persist: true,
 			})
 			if isReplayablePromptContext(context) {
-				messages = append(messages, context.Message)
+				*messages = append(*messages, context.Message)
 			}
 		case "assistant_text":
 			var payload assistantTextPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("decode assistant_text entry: %w", err)
+				return fmt.Errorf("decode assistant_text entry: %w", err)
 			}
 			if strings.TrimSpace(payload.Text) == "" && strings.TrimSpace(payload.ReasoningContent) != "" && len(openToolCalls) > 0 {
 				continue
@@ -150,7 +491,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 			if strings.TrimSpace(payload.Text) == "" && !hasReplayableReasoningPayload(payload.ReasoningContent, payload.ReasoningSignature, payload.ReasoningSignatureSource) {
 				continue
 			}
-			messages = append(messages, modeladapter.Message{
+			*messages = append(*messages, modeladapter.Message{
 				Role:                            "assistant",
 				Content:                         strings.TrimSpace(payload.Text),
 				ReasoningContent:                payload.ReasoningContent,
@@ -163,11 +504,11 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 		case "tool_call":
 			var payload toolCallEntryPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("decode tool_call entry: %w", err)
+				return fmt.Errorf("decode tool_call entry: %w", err)
 			}
 			toolCall := &agentv1.ToolCall{}
 			if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
-				return nil, fmt.Errorf("decode tool_call payload: %w", err)
+				return fmt.Errorf("decode tool_call payload: %w", err)
 			}
 			replayMessage, ok := promptengine.BuildAssistantToolCallReplayMessage(payload.ToolCallID, toolCall)
 			if !ok {
@@ -180,23 +521,23 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 			replayMessage.OpenAIResponsesReasoningStatus = payload.ReasoningStatus
 			replayMessage.OpenAIResponsesReasoningSummary = append(json.RawMessage(nil), payload.ReasoningSummary...)
 			applyPromptProviderMetadataToFirstToolCall(&replayMessage, payload.ProviderItemID, payload.ProviderCallID, payload.ProviderStatus)
-			messages = append(messages, toModelMessage(replayMessage))
+			*messages = append(*messages, toModelMessage(replayMessage))
 			if toolCallID := strings.TrimSpace(payload.ToolCallID); toolCallID != "" {
-				toolCallMessageIndexes[toolCallID] = len(messages) - 1
+				toolCallMessageIndexes[toolCallID] = len(*messages) - 1
 				seenToolCalls[toolCallID] = struct{}{}
 				openToolCalls[toolCallID] = struct{}{}
 			}
 		case "tool_result":
 			var payload toolResultEntryPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return nil, fmt.Errorf("decode tool_result entry: %w", err)
+				return fmt.Errorf("decode tool_result entry: %w", err)
 			}
 			historicalToolResult := isHistoricalReplayToolResult(conversation, entry)
 			toolCallID := strings.TrimSpace(payload.ToolCallID)
 			if _, ok := seenToolCalls[toolCallID]; ok {
 				delete(openToolCalls, toolCallID)
-				if index, found := toolCallMessageIndexes[toolCallID]; found && index >= 0 && index < len(messages) {
-					overrideModelToolReplayFromEntry(&messages[index], payload.ToolName, payload.Arguments)
+				if index, found := toolCallMessageIndexes[toolCallID]; found && index >= 0 && index < len(*messages) {
+					overrideModelToolReplayFromEntry(&(*messages)[index], payload.ToolName, payload.Arguments)
 					delete(toolCallMessageIndexes, toolCallID)
 				}
 				var toolCall *agentv1.ToolCall
@@ -220,23 +561,23 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 					replayMessage, ok := promptengine.BuildToolResultReplayMessage(toolCallID, toolCall)
 					if ok {
 						replayMessage.Name = toolName
-						replayMessage.Content = limitProjectedToolResultReplay(toolName, replayMessage.Content, payload.ResultText, true, historicalToolResult)
-						messages = append(messages, toModelMessage(replayMessage))
+						replayMessage.Content = limitProjectedToolResultReplayWithStaleLimit(toolName, replayMessage.Content, payload.ResultText, true, historicalToolResult, staleLimit)
+						*messages = append(*messages, toModelMessage(replayMessage))
 						continue
 					}
 				}
-				messages = append(messages, modeladapter.Message{
+				*messages = append(*messages, modeladapter.Message{
 					Role:       "tool",
 					Name:       toolName,
 					ToolCallID: toolCallID,
-					Content:    limitProjectedToolResultReplay(toolName, payload.ResultText, "", false, historicalToolResult),
+					Content:    limitProjectedToolResultReplayWithStaleLimit(toolName, payload.ResultText, "", false, historicalToolResult, staleLimit),
 				})
 				continue
 			}
 			if len(payload.ToolCall) > 0 {
 				toolCall := &agentv1.ToolCall{}
 				if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
-					return nil, fmt.Errorf("decode tool_result tool_call entry: %w", err)
+					return fmt.Errorf("decode tool_result tool_call entry: %w", err)
 				}
 				replayMessages, ok := promptengine.BuildToolCallReplayMessages(payload.ToolCallID, toolCall)
 				if !ok {
@@ -258,9 +599,9 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 				for _, replay := range replayMessages {
 					if strings.TrimSpace(replay.Role) == "tool" {
 						toolName := firstNonEmpty(strings.TrimSpace(replay.Name), strings.TrimSpace(payload.ToolName))
-						replay.Content = limitProjectedToolResultReplay(toolName, replay.Content, payload.ResultText, true, historicalToolResult)
+						replay.Content = limitProjectedToolResultReplayWithStaleLimit(toolName, replay.Content, payload.ResultText, true, historicalToolResult, staleLimit)
 					}
-					messages = append(messages, toModelMessage(replay))
+					*messages = append(*messages, toModelMessage(replay))
 				}
 				continue
 			}
@@ -278,7 +619,7 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 			if isLegacyPatchEditToolName(payload.ToolName) {
 				effectiveArguments = "{}"
 			}
-			messages = append(messages,
+			*messages = append(*messages,
 				modeladapter.Message{
 					Role:                            "assistant",
 					ReasoningContent:                payload.ReasoningContent,
@@ -303,12 +644,12 @@ func (projector *HistoryProjector) ProjectPromptReplay(conversation *Conversatio
 					Role:       "tool",
 					Name:       effectiveToolName,
 					ToolCallID: strings.TrimSpace(payload.ToolCallID),
-					Content:    limitProjectedToolResultReplay(payload.ToolName, payload.ResultText, "", false, historicalToolResult),
+					Content:    limitProjectedToolResultReplayWithStaleLimit(payload.ToolName, payload.ResultText, "", false, historicalToolResult, staleLimit),
 				},
 			)
 		}
 	}
-	return normalizeReplayMessageSequence(messages), nil
+	return nil
 }
 
 func compactedPromptProjectionEntries(entries []HistoryEntry) []HistoryEntry {
@@ -536,6 +877,14 @@ func (projector *HistoryProjector) ProjectLegacyCheckpoint(conversation *Convers
 
 // ProjectCheckpointProjection 同时返回 checkpoint 状态及其引用的内容寻址 Blob。
 func (projector *HistoryProjector) ProjectCheckpointProjection(conversation *ConversationFile) (*CheckpointProjection, error) {
+	return projector.ProjectCheckpointProjectionWithOptions(conversation, checkpointProjectionOptions{})
+}
+
+// ProjectCheckpointProjectionWithOptions projects a checkpoint with optional
+// wire-budget bounds for live RunSSE publishing so long chats do not decode
+// hundreds of megabytes of historical turns only for trimCheckpointForWire to
+// discard them. Canonical persisted history is untouched.
+func (projector *HistoryProjector) ProjectCheckpointProjectionWithOptions(conversation *ConversationFile, opts checkpointProjectionOptions) (*CheckpointProjection, error) {
 	blobs := newCheckpointBlobGraph()
 	state := &agentv1.ConversationStateStructure{
 		TokenDetails: &agentv1.ConversationTokenDetails{
@@ -575,12 +924,20 @@ func (projector *HistoryProjector) ProjectCheckpointProjection(conversation *Con
 			state.CommunicateUpdateStatesByParentToolCallId = map[string]*agentv1.CommunicateUpdateTurnState{key: turnState}
 		}
 	}
-	turnIDs, err := projectCheckpointTurnBlobs(conversation, blobs)
+	turnIDs, truncatedTurns, err := projector.projectCheckpointTurnBlobsWithOptions(conversation, blobs, opts.RecentBlobTurns)
 	if err != nil {
 		return nil, err
 	}
-	state.Turns = append(cloneByteSlices(conversation.ImportedTurnIDs), turnIDs...)
-	replayMessages, err := projector.ProjectPromptReplay(conversation)
+	if truncatedTurns {
+		state.Turns = turnIDs
+	} else {
+		state.Turns = append(cloneByteSlices(conversation.ImportedTurnIDs), turnIDs...)
+	}
+	replaySource := conversation
+	if opts.MaxRootMessagesBytes > 0 && len(conversation.Entries) > 256 {
+		replaySource = sliceConversationTailForCheckpointReplay(conversation, opts.MaxRootMessagesBytes)
+	}
+	replayMessages, err := projector.ProjectPromptReplay(replaySource)
 	if err != nil {
 		return nil, err
 	}
@@ -602,7 +959,12 @@ func (projector *HistoryProjector) ProjectCheckpointProjection(conversation *Con
 		})
 	}
 	promptReplay = filterCheckpointPersistentToolReplay(promptReplay)
-	rootPromptMessages, err := promptengine.EncodeReplayMessages(promptReplay)
+	var rootPromptMessages [][]byte
+	if opts.MaxRootMessagesBytes > 0 {
+		rootPromptMessages, err = encodeReplayMessagesBoundedTail(promptReplay, opts.MaxRootMessagesBytes)
+	} else {
+		rootPromptMessages, err = promptengine.EncodeReplayMessages(promptReplay)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -610,9 +972,99 @@ func (projector *HistoryProjector) ProjectCheckpointProjection(conversation *Con
 	return &CheckpointProjection{State: state, Blobs: blobs.list()}, nil
 }
 
-func projectCheckpointTurnBlobs(conversation *ConversationFile, blobs *checkpointBlobGraph) ([][]byte, error) {
-	if conversation == nil || blobs == nil {
+// sliceConversationTailForCheckpointReplay selects only the newest tail turns
+// (plus the latest compaction summary if any) that can possibly fit within the
+// wire checkpoint budget, avoiding cold-start decoding of hundreds of megabytes
+// of older turns whose encoded JSON would immediately be trimmed away.
+func sliceConversationTailForCheckpointReplay(conversation *ConversationFile, maxWireBytes int) *ConversationFile {
+	if conversation == nil || len(conversation.Entries) <= 256 || maxWireBytes <= 0 {
+		return conversation
+	}
+	targetRawBytes := maxWireBytes * 6
+	if targetRawBytes < 2*1024*1024 {
+		targetRawBytes = 2 * 1024 * 1024
+	}
+	entries := conversation.Entries
+	rawBytes := 0
+	turnsSeen := 0
+	lastTurn := int64(-1)
+	cutIdx := len(entries)
+	for i := len(entries) - 1; i >= 0; i-- {
+		e := entries[i]
+		if e.TurnSeq > 0 && e.TurnSeq != lastTurn {
+			if turnsSeen >= 16 && rawBytes >= targetRawBytes {
+				break
+			}
+			lastTurn = e.TurnSeq
+			turnsSeen++
+		}
+		rawBytes += len(e.Payload)
+		cutIdx = i
+	}
+	if cutIdx <= 0 {
+		return conversation
+	}
+	// Preserve any latest compaction summary entry before cutIdx.
+	summaryIdx := -1
+	for i := cutIdx - 1; i >= 0; i-- {
+		if isCompactionSummaryKind(entries[i].Kind) {
+			summaryIdx = i
+			break
+		}
+	}
+	tail := make([]HistoryEntry, 0, len(entries)-cutIdx+1)
+	if summaryIdx >= 0 {
+		tail = append(tail, entries[summaryIdx])
+	}
+	tail = append(tail, entries[cutIdx:]...)
+	shallow := *conversation
+	shallow.Entries = tail
+	return &shallow
+}
+
+// encodeReplayMessagesBoundedTail encodes only the newest messages from the
+// tail up to maxBytes (+ a small margin so trimCheckpointForWire still makes
+// the final exact protobuf size decision), avoiding marshaling thousands of
+// historical messages that would immediately be dropped.
+func encodeReplayMessagesBoundedTail(messages []promptengine.Message, maxBytes int) ([][]byte, error) {
+	if len(messages) == 0 {
 		return nil, nil
+	}
+	budget := maxBytes + 64*1024
+	rev := make([][]byte, 0, min(len(messages), 64))
+	total := 0
+	for i := len(messages) - 1; i >= 0; i-- {
+		one, err := promptengine.EncodeReplayMessages(messages[i : i+1])
+		if err != nil {
+			return nil, err
+		}
+		if len(one) == 0 {
+			continue
+		}
+		item := one[0]
+		if total > 0 && total+len(item) > budget {
+			break
+		}
+		rev = append(rev, item)
+		total += len(item)
+		if total >= budget {
+			break
+		}
+	}
+	for left, right := 0, len(rev)-1; left < right; left, right = left+1, right-1 {
+		rev[left], rev[right] = rev[right], rev[left]
+	}
+	return rev, nil
+}
+
+func projectCheckpointTurnBlobs(conversation *ConversationFile, blobs *checkpointBlobGraph) ([][]byte, error) {
+	turnIDs, _, err := (*HistoryProjector)(nil).projectCheckpointTurnBlobsWithOptions(conversation, blobs, 0)
+	return turnIDs, err
+}
+
+func (projector *HistoryProjector) projectCheckpointTurnBlobsWithOptions(conversation *ConversationFile, blobs *checkpointBlobGraph, recentBlobTurns int) ([][]byte, bool, error) {
+	if conversation == nil || blobs == nil {
+		return nil, false, nil
 	}
 	grouped := make(map[int64][]HistoryEntry)
 	order := make([]int64, 0, conversation.NextTurnSeq)
@@ -625,163 +1077,210 @@ func projectCheckpointTurnBlobs(conversation *ConversationFile, blobs *checkpoin
 		}
 		grouped[entry.TurnSeq] = append(grouped[entry.TurnSeq], entry)
 	}
+	truncatedTurns := false
+	if recentBlobTurns > 0 && len(order) > recentBlobTurns {
+		order = order[len(order)-recentBlobTurns:]
+		truncatedTurns = true
+	}
 
+	currentTurnSeq := conversation.NextTurnSeq - 1
 	turnIDs := make([][]byte, 0, len(order))
 	for _, turnSeq := range order {
 		entries := grouped[turnSeq]
-		var userMessageID []byte
-		var turnRequestID string
-		stepIDs := make([][]byte, 0, len(entries))
-		seenToolCalls := make(map[string]struct{})
-		openToolCalls := make(map[string]struct{})
-		for _, entry := range entries {
-			if turnRequestID == "" {
-				turnRequestID = strings.TrimSpace(entry.RequestID)
-			}
-			switch strings.TrimSpace(entry.Kind) {
-			case "user_message":
-				userMessage := &agentv1.UserMessage{}
-				if err := protojson.Unmarshal(entry.Payload, userMessage); err != nil {
-					return nil, fmt.Errorf("decode checkpoint user_message: %w", err)
-				}
-				payload, err := proto.Marshal(userMessage)
-				if err != nil {
-					return nil, err
-				}
-				userMessageID = blobs.add(payload)
-			case "assistant_text":
-				var payload assistantTextPayload
-				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-					return nil, err
-				}
-				if strings.TrimSpace(payload.Text) == "" && strings.TrimSpace(payload.ReasoningContent) != "" && len(openToolCalls) > 0 {
-					continue
-				}
-				if strings.TrimSpace(payload.ReasoningContent) != "" {
-					stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-						Message: &agentv1.ConversationStep_ThinkingMessage{
-							ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
-						},
-					})
-					if err != nil {
-						return nil, err
+		historicalTurn := currentTurnSeq > 0 && turnSeq > 0 && turnSeq < currentTurnSeq
+		if historicalTurn && projector != nil {
+			if key, ok := makeProjectorTurnCacheKey(conversation.ConversationID, turnSeq, entries, 0); ok {
+				if cached, hit := projector.getCachedBlobTurn(key); hit {
+					if len(cached.turnID) > 0 {
+						for _, blob := range cached.blobs {
+							blobs.add(blob.Data)
+						}
+						turnIDs = append(turnIDs, append([]byte(nil), cached.turnID...))
 					}
-					stepIDs = append(stepIDs, stepID)
-				}
-				if strings.TrimSpace(payload.Text) == "" {
 					continue
 				}
+				turnGraph := newCheckpointBlobGraph()
+				turnID, err := projectSingleCheckpointTurn(entries, turnGraph)
+				if err != nil {
+					return nil, false, err
+				}
+				turnBlobs := turnGraph.list()
+				projector.putCachedBlobTurn(key, cachedCheckpointTurnBlobs{
+					turnID: append([]byte(nil), turnID...),
+					blobs:  turnBlobs,
+				})
+				if len(turnID) > 0 {
+					for _, blob := range turnBlobs {
+						blobs.add(blob.Data)
+					}
+					turnIDs = append(turnIDs, turnID)
+				}
+				continue
+			}
+		}
+		turnID, err := projectSingleCheckpointTurn(entries, blobs)
+		if err != nil {
+			return nil, false, err
+		}
+		if len(turnID) > 0 {
+			turnIDs = append(turnIDs, turnID)
+		}
+	}
+	return turnIDs, truncatedTurns, nil
+}
+
+func projectSingleCheckpointTurn(entries []HistoryEntry, blobs *checkpointBlobGraph) ([]byte, error) {
+	var userMessageID []byte
+	var turnRequestID string
+	stepIDs := make([][]byte, 0, len(entries))
+	seenToolCalls := make(map[string]struct{})
+	openToolCalls := make(map[string]struct{})
+	for _, entry := range entries {
+		if turnRequestID == "" {
+			turnRequestID = strings.TrimSpace(entry.RequestID)
+		}
+		switch strings.TrimSpace(entry.Kind) {
+		case "user_message":
+			userMessage := &agentv1.UserMessage{}
+			if err := protojson.Unmarshal(entry.Payload, userMessage); err != nil {
+				return nil, fmt.Errorf("decode checkpoint user_message: %w", err)
+			}
+			payload, err := proto.Marshal(userMessage)
+			if err != nil {
+				return nil, err
+			}
+			userMessageID = blobs.add(payload)
+		case "assistant_text":
+			var payload assistantTextPayload
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(payload.Text) == "" && strings.TrimSpace(payload.ReasoningContent) != "" && len(openToolCalls) > 0 {
+				continue
+			}
+			if strings.TrimSpace(payload.ReasoningContent) != "" {
 				stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-					Message: &agentv1.ConversationStep_AssistantMessage{
-						AssistantMessage: &agentv1.AssistantMessage{Text: rewriteManagedCanvasLinksForCheckpoint(strings.TrimSpace(payload.Text))},
+					Message: &agentv1.ConversationStep_ThinkingMessage{
+						ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
 					},
 				})
 				if err != nil {
 					return nil, err
 				}
 				stepIDs = append(stepIDs, stepID)
-			case "tool_call":
-				var payload toolCallEntryPayload
-				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-					return nil, err
-				}
-				if strings.TrimSpace(payload.ReasoningContent) != "" {
-					stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-						Message: &agentv1.ConversationStep_ThinkingMessage{
-							ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
-						},
-					})
-					if err != nil {
-						return nil, err
-					}
-					stepIDs = append(stepIDs, stepID)
-				}
-				toolCall := &agentv1.ToolCall{}
-				if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
-					return nil, err
-				}
-				if !shouldPersistToolResultName(firstNonEmpty(strings.TrimSpace(payload.ToolName), inferToolName(toolCall))) {
-					continue
-				}
+			}
+			if strings.TrimSpace(payload.Text) == "" {
+				continue
+			}
+			stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
+				Message: &agentv1.ConversationStep_AssistantMessage{
+					AssistantMessage: &agentv1.AssistantMessage{Text: rewriteManagedCanvasLinksForCheckpoint(strings.TrimSpace(payload.Text))},
+				},
+			})
+			if err != nil {
+				return nil, err
+			}
+			stepIDs = append(stepIDs, stepID)
+		case "tool_call":
+			var payload toolCallEntryPayload
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				return nil, err
+			}
+			if strings.TrimSpace(payload.ReasoningContent) != "" {
 				stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-					Message: &agentv1.ConversationStep_ToolCall{ToolCall: toolCall},
-				})
-				if err != nil {
-					return nil, err
-				}
-				stepIDs = append(stepIDs, stepID)
-				if toolCallID := strings.TrimSpace(payload.ToolCallID); toolCallID != "" {
-					seenToolCalls[toolCallID] = struct{}{}
-					openToolCalls[toolCallID] = struct{}{}
-				}
-			case "tool_result":
-				var payload toolResultEntryPayload
-				if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-					return nil, err
-				}
-				if toolCallID := strings.TrimSpace(payload.ToolCallID); toolCallID != "" {
-					if _, ok := seenToolCalls[toolCallID]; ok {
-						delete(openToolCalls, toolCallID)
-						continue
-					}
-				}
-				if strings.TrimSpace(payload.ReasoningContent) != "" {
-					stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-						Message: &agentv1.ConversationStep_ThinkingMessage{
-							ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
-						},
-					})
-					if err != nil {
-						return nil, err
-					}
-					stepIDs = append(stepIDs, stepID)
-				}
-				if len(payload.ToolCall) == 0 {
-					continue
-				}
-				toolCall := &agentv1.ToolCall{}
-				if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
-					return nil, err
-				}
-				name := firstNonEmpty(payload.ToolName, inferToolName(toolCall))
-				if entry.NativeWebResult && (name == "WebSearch" || name == "WebFetch") {
-					// Unlike a live update, a checkpoint step has no enclosing call ID.
-					if toolCall.GetToolCallId() == "" {
-						toolCall.ToolCallId = stringPtr(payload.ToolCallID)
-					}
-				} else if !shouldPersistToolResultName(name) {
-					continue
-				}
-				stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
-					Message: &agentv1.ConversationStep_ToolCall{ToolCall: toolCall},
+					Message: &agentv1.ConversationStep_ThinkingMessage{
+						ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
+					},
 				})
 				if err != nil {
 					return nil, err
 				}
 				stepIDs = append(stepIDs, stepID)
 			}
+			toolCall := &agentv1.ToolCall{}
+			if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
+				return nil, err
+			}
+			if !shouldPersistToolResultName(firstNonEmpty(strings.TrimSpace(payload.ToolName), inferToolName(toolCall))) {
+				continue
+			}
+			stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
+				Message: &agentv1.ConversationStep_ToolCall{ToolCall: toolCall},
+			})
+			if err != nil {
+				return nil, err
+			}
+			stepIDs = append(stepIDs, stepID)
+			if toolCallID := strings.TrimSpace(payload.ToolCallID); toolCallID != "" {
+				seenToolCalls[toolCallID] = struct{}{}
+				openToolCalls[toolCallID] = struct{}{}
+			}
+		case "tool_result":
+			var payload toolResultEntryPayload
+			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
+				return nil, err
+			}
+			if toolCallID := strings.TrimSpace(payload.ToolCallID); toolCallID != "" {
+				if _, ok := seenToolCalls[toolCallID]; ok {
+					delete(openToolCalls, toolCallID)
+					continue
+				}
+			}
+			if strings.TrimSpace(payload.ReasoningContent) != "" {
+				stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
+					Message: &agentv1.ConversationStep_ThinkingMessage{
+						ThinkingMessage: &agentv1.ThinkingMessage{Text: payload.ReasoningContent},
+					},
+				})
+				if err != nil {
+					return nil, err
+				}
+				stepIDs = append(stepIDs, stepID)
+			}
+			if len(payload.ToolCall) == 0 {
+				continue
+			}
+			toolCall := &agentv1.ToolCall{}
+			if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
+				return nil, err
+			}
+			name := firstNonEmpty(payload.ToolName, inferToolName(toolCall))
+			if entry.NativeWebResult && (name == "WebSearch" || name == "WebFetch") {
+				// Unlike a live update, a checkpoint step has no enclosing call ID.
+				if toolCall.GetToolCallId() == "" {
+					toolCall.ToolCallId = stringPtr(payload.ToolCallID)
+				}
+			} else if !shouldPersistToolResultName(name) {
+				continue
+			}
+			stepID, err := addCheckpointStepBlob(blobs, &agentv1.ConversationStep{
+				Message: &agentv1.ConversationStep_ToolCall{ToolCall: toolCall},
+			})
+			if err != nil {
+				return nil, err
+			}
+			stepIDs = append(stepIDs, stepID)
 		}
-		if len(userMessageID) == 0 && len(stepIDs) == 0 {
-			continue
-		}
-		agentTurn := &agentv1.AgentConversationTurnStructure{
-			UserMessage: userMessageID,
-			Steps:       stepIDs,
-		}
-		if turnRequestID != "" {
-			agentTurn.RequestId = &turnRequestID
-		}
-		turnPayload, err := proto.Marshal(&agentv1.ConversationTurnStructure{
-			Turn: &agentv1.ConversationTurnStructure_AgentConversationTurn{
-				AgentConversationTurn: agentTurn,
-			},
-		})
-		if err != nil {
-			return nil, err
-		}
-		turnIDs = append(turnIDs, blobs.add(turnPayload))
 	}
-	return turnIDs, nil
+	if len(userMessageID) == 0 && len(stepIDs) == 0 {
+		return nil, nil
+	}
+	agentTurn := &agentv1.AgentConversationTurnStructure{
+		UserMessage: userMessageID,
+		Steps:       stepIDs,
+	}
+	if turnRequestID != "" {
+		agentTurn.RequestId = &turnRequestID
+	}
+	turnPayload, err := proto.Marshal(&agentv1.ConversationTurnStructure{
+		Turn: &agentv1.ConversationTurnStructure_AgentConversationTurn{
+			AgentConversationTurn: agentTurn,
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+	return blobs.add(turnPayload), nil
 }
 
 // rewriteManagedCanvasLinksForCheckpoint 让旧版客户端走会绑定当前任务的 Canvas bundle 打开路径。

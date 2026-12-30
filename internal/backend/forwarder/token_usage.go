@@ -127,7 +127,11 @@ func (service *Service) updateConversationTokenState(stream *ActiveStream, conve
 			item.TokenDetailsMaxTokens = resolvedWindowTokens
 		}
 		if finalizeAutoCompaction {
-			updateConversationAutoCompactionState(item, requestTokensTotal, autoCompactionReserveTokens, modelCallID, now)
+			budgetOverride := int64(0)
+			if item.TokenDetailsMaxTokens > 0 {
+				budgetOverride = service.configuredAutoCompactionBudgetTokens(int64(item.TokenDetailsMaxTokens), autoCompactionReserveTokens)
+			}
+			updateConversationAutoCompactionStateWithBudget(item, requestTokensTotal, autoCompactionReserveTokens, budgetOverride, modelCallID, now)
 		}
 		return nil
 	})
@@ -164,6 +168,10 @@ func activeStreamPromptAnchorMessageCount(stream *ActiveStream) int {
 }
 
 func updateConversationAutoCompactionState(conversation *ConversationFile, promptTokensTotal int64, reserveTokens int64, modelCallID string, triggeredAt time.Time) {
+	updateConversationAutoCompactionStateWithBudget(conversation, promptTokensTotal, reserveTokens, 0, modelCallID, triggeredAt)
+}
+
+func updateConversationAutoCompactionStateWithBudget(conversation *ConversationFile, promptTokensTotal int64, reserveTokens int64, budgetOverride int64, modelCallID string, triggeredAt time.Time) {
 	if conversation == nil {
 		return
 	}
@@ -178,7 +186,10 @@ func updateConversationAutoCompactionState(conversation *ConversationFile, promp
 	if reserveTokens <= 0 {
 		reserveTokens = compactionAutoReserveTokens
 	}
-	budgetTokens := autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+	budgetTokens := budgetOverride
+	if budgetTokens <= 0 {
+		budgetTokens = autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+	}
 	if promptTokensTotal < budgetTokens {
 		clearConversationAutoCompactionState(conversation)
 		return

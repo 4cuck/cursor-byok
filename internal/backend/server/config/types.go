@@ -49,6 +49,36 @@ const (
 	// DefaultBillingQueryEnabled 表示是否默认允许向上游查询余额/计费接口。
 	// 关闭后首页不再轮询、模型配置/供应商详情页的手动查询也会被拦截；本地成本估算不受影响。
 	DefaultBillingQueryEnabled = true
+
+	// 长会话性能调优默认值（全部默认无损保留完整上下文，可在设置页调整）。
+	DefaultLongChatIncrementalHistoryPersist      = true
+	DefaultLongChatHistoryPersistDebounceMs       = 500
+	MinLongChatHistoryPersistDebounceMs           = 100
+	MaxLongChatHistoryPersistDebounceMs           = 10_000
+	DefaultLongChatCheckpointMinIntervalMs        = 1500
+	MinLongChatCheckpointMinIntervalMs            = 250
+	MaxLongChatCheckpointMinIntervalMs            = 15_000
+	DefaultLongChatCheckpointRecentTurns          = 12
+	MaxLongChatCheckpointRecentTurns              = 500
+	DefaultLongChatCursorFastPathEnabled          = true
+	DefaultLongChatCursorBlobMemoryCacheMB        = 128
+	MinLongChatCursorBlobMemoryCacheMB            = 16
+	MaxLongChatCursorBlobMemoryCacheMB            = 2048
+	DefaultLongChatAsyncCursorBlobDiskWrite       = true
+	DefaultLongChatAutoCompactionThresholdPercent = 90
+	MinLongChatAutoCompactionThresholdPercent     = 30
+	MaxLongChatAutoCompactionThresholdPercent     = 95
+	DefaultLongChatAutoCompactionMaxTokens        = 0
+	MinLongChatAutoCompactionMaxTokens            = 32_000
+	MaxLongChatAutoCompactionMaxTokens            = 2_000_000
+	DefaultLongChatRecentFullTurnsPreserved       = 5
+	MinLongChatRecentFullTurnsPreserved           = 1
+	MaxLongChatRecentFullTurnsPreserved           = 30
+	DefaultLongChatStaleToolResultMaxKB           = 4
+	MaxLongChatStaleToolResultMaxKB               = 128
+	DefaultLongChatAutoPruneOrphanBlobs           = true
+	DefaultLongChatOrphanBlobRetentionDays        = 7
+	MaxLongChatOrphanBlobRetentionDays            = 365
 )
 
 type ModelPricing = legacyruntime.ModelPricing
@@ -186,6 +216,42 @@ type LocalResponseCacheConfig struct {
 	Persist bool `json:"persist,omitempty" yaml:"persist,omitempty"`
 }
 
+// LongChatPerformanceConfig 控制长会话本地运行、磁盘持久化、Checkpoint 同步与
+// 自动上下文投影/摘要性能参数。默认全链路无损保留完整上下文。
+type LongChatPerformanceConfig struct {
+	// IncrementalHistoryPersist 使用追加式 context.delta.jsonl WAL 落盘，
+	// 避免每次防抖刷盘都整文件读写数十/上百 MB 的 context.json；默认 true。
+	IncrementalHistoryPersist bool `json:"incrementalHistoryPersist" yaml:"incrementalHistoryPersist"`
+	// HistoryPersistDebounceMs 控制回合中历史追加落盘的防抖毫秒数；<=0 使用默认 500ms。
+	HistoryPersistDebounceMs int `json:"historyPersistDebounceMs,omitempty" yaml:"historyPersistDebounceMs,omitempty"`
+	// CheckpointMinIntervalMs 控制回合中非强制 Checkpoint 广播的最小间隔毫秒数；<=0 使用默认 1500ms。
+	CheckpointMinIntervalMs int `json:"checkpointMinIntervalMs,omitempty" yaml:"checkpointMinIntervalMs,omitempty"`
+	// CheckpointRecentTurns 控制在线 Checkpoint 仅同步最近 N 轮的 KV Blob（完整历史仍保留在本地）。
+	// 0 = 默认 12 轮；负数（如 -1）= 同步全部历史轮次。
+	CheckpointRecentTurns int `json:"checkpointRecentTurns,omitempty" yaml:"checkpointRecentTurns,omitempty"`
+	// CursorFastPathEnabled 为已有上游 Checkpoint 的 Cursor 账户模型跳过冗余全量本地 Prompt 重编译
+	// （上游拒绝 Checkpoint 时仍自动回退全量重编译恢复）；默认 true。
+	CursorFastPathEnabled bool `json:"cursorFastPathEnabled" yaml:"cursorFastPathEnabled"`
+	// CursorBlobMemoryCacheMB 限制 Cursor KV Blob 内存 LRU 缓存大小（MB，淘汰后透明回源磁盘）；<=0 默认 128MB。
+	CursorBlobMemoryCacheMB int `json:"cursorBlobMemoryCacheMB,omitempty" yaml:"cursorBlobMemoryCacheMB,omitempty"`
+	// AsyncCursorBlobDiskWrite 让 Cursor KV Blob 与 Checkpoint 落盘在后台分片写入，不阻塞流读取协程；默认 true。
+	AsyncCursorBlobDiskWrite bool `json:"asyncCursorBlobDiskWrite" yaml:"asyncCursorBlobDiskWrite"`
+	// AutoCompactionThresholdPercent 控制自动摘要/上下文投影触发的窗口占比（%）；<=0 默认 90（范围 30..95）。
+	AutoCompactionThresholdPercent int `json:"autoCompactionThresholdPercent,omitempty" yaml:"autoCompactionThresholdPercent,omitempty"`
+	// AutoCompactionMaxTokens 可选绝对活跃 Token 上限：>0 时（如 200000 / 250000）在大窗口模型
+	// （如 1M Gemini Hydrogen）上提前触发摘要保留近期完整轮次，兼顾上下文与首字速度；0 = 跟随窗口占比。
+	AutoCompactionMaxTokens int `json:"autoCompactionMaxTokens,omitempty" yaml:"autoCompactionMaxTokens,omitempty"`
+	// RecentFullTurnsPreserved 控制自动投影/摘要时原样保留的最近完整轮次数；<=0 默认 5（范围 1..30）。
+	RecentFullTurnsPreserved int `json:"recentFullTurnsPreserved,omitempty" yaml:"recentFullTurnsPreserved,omitempty"`
+	// StaleToolResultMaxKB 控制历史轮次大体积工具结果回放截断上限（KB）。
+	// 0 = 默认 4KB；负数（如 -1）= 禁用激进陈旧截断，完整保留各工具常规上限以最大化前缀缓存稳定。
+	StaleToolResultMaxKB int `json:"staleToolResultMaxKB,omitempty" yaml:"staleToolResultMaxKB,omitempty"`
+	// AutoPruneOrphanBlobs 启动后在后台安全清理超过保留天数的未引用孤儿 Cursor Blob（严格保护所有已保存会话引用的 Blob）；默认 true。
+	AutoPruneOrphanBlobs bool `json:"autoPruneOrphanBlobs" yaml:"autoPruneOrphanBlobs"`
+	// OrphanBlobRetentionDays 自动清理孤儿 Cursor Blob 时保留最近多少天的未引用文件；<=0 默认 7 天（范围 1..365）。
+	OrphanBlobRetentionDays int `json:"orphanBlobRetentionDays,omitempty" yaml:"orphanBlobRetentionDays,omitempty"`
+}
+
 // SkillMCPScanConfig 控制跨工具的 Skills / MCP 自动扫描与注入。
 // 默认（Enabled 为 true）开启：扫描主流编码工具（Cursor/Claude/Codex/ZCode/.agents 等）
 // 的技能与 MCP 配置，合并进 RequestContext，还原原生 <agent_skills>/<mcp_file_system> 注入。
@@ -286,6 +352,7 @@ type Config struct {
 	BillingQuery           BillingQueryConfig             `json:"billingQuery" yaml:"billingQuery"`
 	ExternalAPI            ExternalAPIConfig              `json:"externalApi" yaml:"externalApi"`
 	LocalResponseCache     LocalResponseCacheConfig       `json:"localResponseCache" yaml:"localResponseCache"`
+	LongChatPerformance    LongChatPerformanceConfig      `json:"longChatPerformance" yaml:"longChatPerformance"`
 	SkillMCPScan           SkillMCPScanConfig             `json:"skillMcpScan" yaml:"skillMcpScan"`
 	MCPTrustGrants         []runtimeconfig.MCPTrustRecord `json:"mcpTrustGrants,omitempty" yaml:"mcpTrustGrants,omitempty"`
 	Delegation             DelegationConfig               `json:"delegation" yaml:"delegation"`
@@ -307,6 +374,7 @@ func DefaultConfig() Config {
 		ModelAdapters:                   []ModelAdapterConfig{},
 		BillingQuery:                    BillingQueryConfig{Enabled: DefaultBillingQueryEnabled},
 		ExternalAPI:                     ExternalAPIConfig{},
+		LongChatPerformance:             DefaultLongChatPerformanceConfig(),
 		Routing: RoutingConfig{
 			Mode:   DefaultRoutingMode,
 			Policy: routing.DefaultPolicy(),
@@ -363,6 +431,7 @@ func NormalizeConfig(input Config) (Config, error) {
 		return Config{}, fmt.Errorf("apiKey is required when the external API is enabled")
 	}
 	output.LocalResponseCache = normalizeLocalResponseCache(input.LocalResponseCache)
+	output.LongChatPerformance = normalizeLongChatPerformance(input.LongChatPerformance)
 	output.MirrorCapture = input.MirrorCapture
 	output.SkillMCPScan = input.SkillMCPScan
 	output.MCPTrustGrants = normalizeMCPTrustGrants(input.MCPTrustGrants)
@@ -973,6 +1042,90 @@ func normalizeLocalResponseCache(input LocalResponseCacheConfig) LocalResponseCa
 	}
 	if output.MaxEntries <= 0 {
 		output.MaxEntries = DefaultLocalResponseCacheMaxEntries
+	}
+	return output
+}
+
+func DefaultLongChatPerformanceConfig() LongChatPerformanceConfig {
+	return LongChatPerformanceConfig{
+		IncrementalHistoryPersist:      DefaultLongChatIncrementalHistoryPersist,
+		HistoryPersistDebounceMs:       DefaultLongChatHistoryPersistDebounceMs,
+		CheckpointMinIntervalMs:        DefaultLongChatCheckpointMinIntervalMs,
+		CheckpointRecentTurns:          DefaultLongChatCheckpointRecentTurns,
+		CursorFastPathEnabled:          DefaultLongChatCursorFastPathEnabled,
+		CursorBlobMemoryCacheMB:        DefaultLongChatCursorBlobMemoryCacheMB,
+		AsyncCursorBlobDiskWrite:       DefaultLongChatAsyncCursorBlobDiskWrite,
+		AutoCompactionThresholdPercent: DefaultLongChatAutoCompactionThresholdPercent,
+		AutoCompactionMaxTokens:        DefaultLongChatAutoCompactionMaxTokens,
+		RecentFullTurnsPreserved:       DefaultLongChatRecentFullTurnsPreserved,
+		StaleToolResultMaxKB:           DefaultLongChatStaleToolResultMaxKB,
+		AutoPruneOrphanBlobs:           DefaultLongChatAutoPruneOrphanBlobs,
+		OrphanBlobRetentionDays:        DefaultLongChatOrphanBlobRetentionDays,
+	}
+}
+
+func normalizeLongChatPerformance(input LongChatPerformanceConfig) LongChatPerformanceConfig {
+	output := input
+	if output.HistoryPersistDebounceMs <= 0 {
+		output.HistoryPersistDebounceMs = DefaultLongChatHistoryPersistDebounceMs
+	} else if output.HistoryPersistDebounceMs < MinLongChatHistoryPersistDebounceMs {
+		output.HistoryPersistDebounceMs = MinLongChatHistoryPersistDebounceMs
+	} else if output.HistoryPersistDebounceMs > MaxLongChatHistoryPersistDebounceMs {
+		output.HistoryPersistDebounceMs = MaxLongChatHistoryPersistDebounceMs
+	}
+	if output.CheckpointMinIntervalMs <= 0 {
+		output.CheckpointMinIntervalMs = DefaultLongChatCheckpointMinIntervalMs
+	} else if output.CheckpointMinIntervalMs < MinLongChatCheckpointMinIntervalMs {
+		output.CheckpointMinIntervalMs = MinLongChatCheckpointMinIntervalMs
+	} else if output.CheckpointMinIntervalMs > MaxLongChatCheckpointMinIntervalMs {
+		output.CheckpointMinIntervalMs = MaxLongChatCheckpointMinIntervalMs
+	}
+	if output.CheckpointRecentTurns == 0 {
+		output.CheckpointRecentTurns = DefaultLongChatCheckpointRecentTurns
+	} else if output.CheckpointRecentTurns < 0 {
+		output.CheckpointRecentTurns = -1
+	} else if output.CheckpointRecentTurns > MaxLongChatCheckpointRecentTurns {
+		output.CheckpointRecentTurns = MaxLongChatCheckpointRecentTurns
+	}
+	if output.CursorBlobMemoryCacheMB <= 0 {
+		output.CursorBlobMemoryCacheMB = DefaultLongChatCursorBlobMemoryCacheMB
+	} else if output.CursorBlobMemoryCacheMB < MinLongChatCursorBlobMemoryCacheMB {
+		output.CursorBlobMemoryCacheMB = MinLongChatCursorBlobMemoryCacheMB
+	} else if output.CursorBlobMemoryCacheMB > MaxLongChatCursorBlobMemoryCacheMB {
+		output.CursorBlobMemoryCacheMB = MaxLongChatCursorBlobMemoryCacheMB
+	}
+	if output.AutoCompactionThresholdPercent <= 0 {
+		output.AutoCompactionThresholdPercent = DefaultLongChatAutoCompactionThresholdPercent
+	} else if output.AutoCompactionThresholdPercent < MinLongChatAutoCompactionThresholdPercent {
+		output.AutoCompactionThresholdPercent = MinLongChatAutoCompactionThresholdPercent
+	} else if output.AutoCompactionThresholdPercent > MaxLongChatAutoCompactionThresholdPercent {
+		output.AutoCompactionThresholdPercent = MaxLongChatAutoCompactionThresholdPercent
+	}
+	if output.AutoCompactionMaxTokens <= 0 {
+		output.AutoCompactionMaxTokens = 0
+	} else if output.AutoCompactionMaxTokens < MinLongChatAutoCompactionMaxTokens {
+		output.AutoCompactionMaxTokens = MinLongChatAutoCompactionMaxTokens
+	} else if output.AutoCompactionMaxTokens > MaxLongChatAutoCompactionMaxTokens {
+		output.AutoCompactionMaxTokens = MaxLongChatAutoCompactionMaxTokens
+	}
+	if output.RecentFullTurnsPreserved <= 0 {
+		output.RecentFullTurnsPreserved = DefaultLongChatRecentFullTurnsPreserved
+	} else if output.RecentFullTurnsPreserved < MinLongChatRecentFullTurnsPreserved {
+		output.RecentFullTurnsPreserved = MinLongChatRecentFullTurnsPreserved
+	} else if output.RecentFullTurnsPreserved > MaxLongChatRecentFullTurnsPreserved {
+		output.RecentFullTurnsPreserved = MaxLongChatRecentFullTurnsPreserved
+	}
+	if output.StaleToolResultMaxKB == 0 {
+		output.StaleToolResultMaxKB = DefaultLongChatStaleToolResultMaxKB
+	} else if output.StaleToolResultMaxKB < 0 {
+		output.StaleToolResultMaxKB = -1
+	} else if output.StaleToolResultMaxKB > MaxLongChatStaleToolResultMaxKB {
+		output.StaleToolResultMaxKB = MaxLongChatStaleToolResultMaxKB
+	}
+	if output.OrphanBlobRetentionDays <= 0 {
+		output.OrphanBlobRetentionDays = DefaultLongChatOrphanBlobRetentionDays
+	} else if output.OrphanBlobRetentionDays > MaxLongChatOrphanBlobRetentionDays {
+		output.OrphanBlobRetentionDays = MaxLongChatOrphanBlobRetentionDays
 	}
 	return output
 }

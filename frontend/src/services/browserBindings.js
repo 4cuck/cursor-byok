@@ -1979,6 +1979,14 @@ export const ImportConfigProfile = (content) => {
   if (!String(content || "").trim()) return Promise.reject(new Error("导入内容为空"));
   return Promise.resolve({ profile: { id: "imported", name: "导入档案", domains: ["routing"] }, changes: [{ path: "routing.policy.strategy", changeKind: "update", sensitive: false }], bindings: [{ adapterId: "preview-demo-openai", state: "resolved" }], canApply: true });
 };
+export const GetCursorBlobCacheStats = () => {
+  recordPreviewCall("GetCursorBlobCacheStats");
+  return Promise.resolve({ fileCount: 1280, totalBytes: 64 * 1024 * 1024, memoryEntries: 240, memoryBytes: 12 * 1024 * 1024 });
+};
+export const PruneCursorBlobCache = (olderThanDays = 7) => {
+  recordPreviewCall("PruneCursorBlobCache", [olderThanDays]);
+  return Promise.resolve({ deletedFiles: 420, freedBytes: 24 * 1024 * 1024, remainingFiles: 860, remainingBytes: 40 * 1024 * 1024, protectedFiles: 860 });
+};
 
 function previewStructuredQuotaBalance() {
   return {

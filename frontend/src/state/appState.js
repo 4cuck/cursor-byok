@@ -59,6 +59,7 @@ import {
   normalizeDelegationForAdapters,
   normalizeHomeMetrics,
   normalizeLocalResponseCache,
+  normalizeLongChatPerformance,
   normalizeExternalAPI,
   normalizeRouteMode,
   normalizeComputerUseMode,
@@ -242,6 +243,7 @@ function buildConfigPayload(source = appState) {
     billingQuery: normalized.billingQuery,
     externalApi: normalized.externalAPI,
     localResponseCache: normalized.localResponseCache,
+    longChatPerformance: normalized.longChatPerformance,
     mirrorCapture: normalized.mirrorCapture,
     delegation,
     computerUse: normalized.computerUse,
@@ -264,6 +266,7 @@ function buildCachedConfigPayload() {
     homeMetrics: payload.homeMetrics,
     billingQuery: payload.billingQuery,
     localResponseCache: payload.localResponseCache,
+    longChatPerformance: payload.longChatPerformance,
     mirrorCapture: payload.mirrorCapture,
     delegation: payload.delegation,
     computerUse: payload.computerUse,
@@ -288,6 +291,7 @@ function applyConfigToState(config, { modelAdaptersOnly = false } = {}) {
   appState.billingQuery = normalized.billingQuery;
   appState.externalAPI = normalized.externalAPI;
   appState.localResponseCache = normalized.localResponseCache;
+  appState.longChatPerformance = normalized.longChatPerformance;
   appState.mirrorCaptureEnabled = normalized.mirrorCapture.enabled;
   appState.mirrorCaptureProtocolFidelity = normalized.mirrorCapture.protocolFidelity;
   appState.delegation = normalized.delegation;
@@ -569,6 +573,7 @@ export const appState = reactive({
   // External API 的 API Key 不进入 localStorage，真实配置由启动后的 LoadUserConfig 回填。
   externalAPI: cachedConfig.externalAPI,
   localResponseCache: cachedConfig.localResponseCache,
+  longChatPerformance: cachedConfig.longChatPerformance,
   delegation: cachedConfig.delegation,
   // 浮窗偏好是纯前端 UX 状态：localStorage 持久化 + 跨窗口 storage 事件广播。
   // 不进后端 config（后端 config 不含 overlay 字段）。初始给默认值，真实值由
@@ -915,6 +920,28 @@ export async function saveLocalResponseCacheSettings(partial) {
   });
   if (!result.ok) {
     appState.localResponseCache = previous;
+  }
+  return result;
+}
+
+export async function saveLongChatPerformanceSettings(partial) {
+  const currentConfig = await loadPersistedUserConfig();
+  const previous = appState.longChatPerformance;
+  const nextPerf = normalizeLongChatPerformance({
+    ...currentConfig.longChatPerformance,
+    ...previous,
+    ...(partial && typeof partial === "object" ? partial : {}),
+  });
+  appState.longChatPerformance = nextPerf;
+  const result = await persistConfigPayload({
+    ...currentConfig,
+    longChatPerformance: {
+      ...currentConfig.longChatPerformance,
+      ...nextPerf,
+    },
+  });
+  if (!result.ok) {
+    appState.longChatPerformance = previous;
   }
   return result;
 }

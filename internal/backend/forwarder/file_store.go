@@ -2,10 +2,12 @@
 package forwarder
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -22,11 +24,15 @@ import (
 const (
 	conversationStateFileName          = "state.json"
 	conversationContextFileName        = "context.json"
+	conversationContextDeltaFileName   = "context.delta.jsonl"
 	conversationSchemaVersion          = 1
 	conversationLockStaleAfter         = 30 * time.Minute
 	legacyConversationLockStaleAfter   = 30 * time.Second
 	conversationLockAcquireTimeout     = 30 * time.Second
 	staleConversationLockRemoveTimeout = 30 * time.Second
+	conversationStoreCacheMinBytes     = 256 * 1024
+	conversationStoreCacheMaxItems     = 8
+	jsonPrettyIndentMaxBytes           = 64 * 1024
 )
 
 var (
@@ -42,8 +48,26 @@ type conversationProcessLock struct {
 	refs int
 }
 
+type fileStatSignature struct {
+	Exists  bool
+	Size    int64
+	ModNano int64
+}
+
+type cachedConversationRecord struct {
+	StateSig     fileStatSignature
+	ContextSig   fileStatSignature
+	DeltaSig     fileStatSignature
+	Conversation *ConversationFile
+}
+
 type ConversationFileStore struct {
-	root string
+	root               string
+	incrementalPersist func() bool
+
+	cacheMu    sync.Mutex
+	cache      map[string]*cachedConversationRecord
+	cacheOrder []string
 }
 
 type conversationContextFile struct {
@@ -56,7 +80,153 @@ type conversationContextFile struct {
 
 // NewConversationFileStore 创建 JSON history 文件存储。
 func NewConversationFileStore(historyRoot string) *ConversationFileStore {
-	return &ConversationFileStore{root: strings.TrimSpace(historyRoot)}
+	return &ConversationFileStore{
+		root:  strings.TrimSpace(historyRoot),
+		cache: make(map[string]*cachedConversationRecord),
+	}
+}
+
+// SetIncrementalPersistProvider configures a hot-reloadable toggle for
+// append-only context.delta.jsonl persistence. When nil, incremental persistence
+// defaults to enabled.
+func (store *ConversationFileStore) SetIncrementalPersistProvider(provider func() bool) {
+	if store == nil {
+		return
+	}
+	store.cacheMu.Lock()
+	store.incrementalPersist = provider
+	store.cacheMu.Unlock()
+}
+
+func (store *ConversationFileStore) incrementalPersistEnabled() bool {
+	if store == nil {
+		return false
+	}
+	store.cacheMu.Lock()
+	provider := store.incrementalPersist
+	store.cacheMu.Unlock()
+	if provider == nil {
+		return true
+	}
+	return provider()
+}
+
+func statFileSignature(path string) fileStatSignature {
+	info, err := os.Stat(path)
+	if err != nil || info.IsDir() {
+		return fileStatSignature{}
+	}
+	return fileStatSignature{
+		Exists:  true,
+		Size:    info.Size(),
+		ModNano: info.ModTime().UnixNano(),
+	}
+}
+
+func (store *ConversationFileStore) conversationSignatures(conversationID string) (fileStatSignature, fileStatSignature, fileStatSignature) {
+	return statFileSignature(store.statePath(conversationID)),
+		statFileSignature(store.contextPath(conversationID)),
+		statFileSignature(store.contextDeltaPath(conversationID))
+}
+
+func (store *ConversationFileStore) lookupCachedConversation(conversationID string) (*ConversationFile, bool) {
+	if store == nil {
+		return nil, false
+	}
+	stateSig, ctxSig, deltaSig := store.conversationSignatures(conversationID)
+	if !stateSig.Exists || (ctxSig.Size+deltaSig.Size) < conversationStoreCacheMinBytes {
+		return nil, false
+	}
+	store.cacheMu.Lock()
+	defer store.cacheMu.Unlock()
+	rec := store.cache[conversationID]
+	if rec == nil || rec.Conversation == nil {
+		return nil, false
+	}
+	if rec.StateSig != stateSig || rec.ContextSig != ctxSig || rec.DeltaSig != deltaSig {
+		delete(store.cache, conversationID)
+		return nil, false
+	}
+	store.touchCacheOrderLocked(conversationID)
+	return cloneConversationFile(rec.Conversation), true
+}
+
+func (store *ConversationFileStore) storeCachedConversation(conversationID string, conversation *ConversationFile) {
+	if store == nil || conversation == nil {
+		return
+	}
+	stateSig, ctxSig, deltaSig := store.conversationSignatures(conversationID)
+	if !stateSig.Exists || (ctxSig.Size+deltaSig.Size) < conversationStoreCacheMinBytes {
+		store.invalidateCachedConversation(conversationID)
+		return
+	}
+	cloned := cloneConversationFile(conversation)
+	store.cacheMu.Lock()
+	defer store.cacheMu.Unlock()
+	if store.cache == nil {
+		store.cache = make(map[string]*cachedConversationRecord)
+	}
+	store.cache[conversationID] = &cachedConversationRecord{
+		StateSig:     stateSig,
+		ContextSig:   ctxSig,
+		DeltaSig:     deltaSig,
+		Conversation: cloned,
+	}
+	store.touchCacheOrderLocked(conversationID)
+	for len(store.cacheOrder) > conversationStoreCacheMaxItems {
+		oldest := store.cacheOrder[0]
+		store.cacheOrder = store.cacheOrder[1:]
+		delete(store.cache, oldest)
+	}
+}
+
+func (store *ConversationFileStore) updateCachedConversationMeta(conversationID string, meta *ConversationFile, appended []HistoryEntry) {
+	if store == nil || meta == nil {
+		return
+	}
+	stateSig, ctxSig, deltaSig := store.conversationSignatures(conversationID)
+	store.cacheMu.Lock()
+	defer store.cacheMu.Unlock()
+	rec := store.cache[conversationID]
+	if rec == nil || rec.Conversation == nil {
+		return
+	}
+	if (ctxSig.Size + deltaSig.Size) < conversationStoreCacheMinBytes {
+		delete(store.cache, conversationID)
+		return
+	}
+	updated := cloneConversationFile(meta)
+	updated.Entries = append(append([]HistoryEntry(nil), rec.Conversation.Entries...), appended...)
+	rec.StateSig = stateSig
+	rec.ContextSig = ctxSig
+	rec.DeltaSig = deltaSig
+	rec.Conversation = updated
+	store.touchCacheOrderLocked(conversationID)
+}
+
+func (store *ConversationFileStore) invalidateCachedConversation(conversationID string) {
+	if store == nil {
+		return
+	}
+	store.cacheMu.Lock()
+	delete(store.cache, conversationID)
+	for idx, id := range store.cacheOrder {
+		if id == conversationID {
+			store.cacheOrder = append(store.cacheOrder[:idx], store.cacheOrder[idx+1:]...)
+			break
+		}
+	}
+	store.cacheMu.Unlock()
+}
+
+func (store *ConversationFileStore) touchCacheOrderLocked(conversationID string) {
+	for idx, id := range store.cacheOrder {
+		if id == conversationID {
+			store.cacheOrder = append(store.cacheOrder[:idx], store.cacheOrder[idx+1:]...)
+			break
+		}
+	}
+	store.cacheOrder = append(store.cacheOrder, conversationID)
 }
 
 // HistoryDir 返回 history 根路径。
@@ -126,15 +296,27 @@ func (store *ConversationFileStore) ConversationExists(conversationID string) bo
 	return err == nil && !info.IsDir()
 }
 
-// LoadConversation 读取 state.json + context.json。
+// LoadConversation 读取 state.json + context.json（含追加 WAL context.delta.jsonl）。
 func (store *ConversationFileStore) LoadConversation(conversationID string) (*ConversationFile, error) {
 	if store == nil {
 		return nil, fmt.Errorf("conversation file store is nil")
 	}
-	return store.mutateConversation(conversationID, false, nil)
+	normalizedConversationID, err := validateConversationID(conversationID)
+	if err != nil {
+		return nil, err
+	}
+	if cached, ok := store.lookupCachedConversation(normalizedConversationID); ok {
+		return cached, nil
+	}
+	conversation, err := store.mutateConversation(normalizedConversationID, false, nil)
+	if err != nil || conversation == nil {
+		return conversation, err
+	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
+	return conversation, nil
 }
 
-// AppendEntries 把已经发生的语义事件追加到 context.json，并同步 state.json。
+// AppendEntries 把已经发生的语义事件追加到历史存储，并同步 state.json。
 func (store *ConversationFileStore) AppendEntries(conversationID string, entries []HistoryEntry) (*ConversationFile, []HistoryEntry, error) {
 	if store == nil {
 		return nil, nil, fmt.Errorf("conversation file store is nil")
@@ -155,6 +337,27 @@ func (store *ConversationFileStore) AppendEntries(conversationID string, entries
 		return nil, nil, err
 	}
 	defer release()
+
+	if store.canFastAppendDeltaLocked(normalizedConversationID) {
+		meta, assigned, ok, fastErr := store.appendEntriesDeltaLocked(normalizedConversationID, nil, entries)
+		if fastErr != nil {
+			return nil, nil, fastErr
+		}
+		if ok {
+			store.updateCachedConversationMeta(normalizedConversationID, meta, assigned)
+			if cached, hit := store.lookupCachedConversation(normalizedConversationID); hit {
+				return cached, assigned, nil
+			}
+			// Fall back to reading full entries only when caller needs full ConversationFile
+			// on a cold cache. Small conversations take <1ms; hot long chats hit cache above.
+			full, readErr := store.readConversationLocked(normalizedConversationID)
+			if readErr != nil {
+				return nil, nil, readErr
+			}
+			store.storeCachedConversation(normalizedConversationID, full)
+			return cloneConversationFile(full), assigned, nil
+		}
+	}
 
 	conversation, err := store.readConversationLocked(normalizedConversationID)
 	if err != nil {
@@ -181,7 +384,81 @@ func (store *ConversationFileStore) AppendEntries(conversationID string, entries
 	if err := store.writeConversationLocked(normalizedConversationID, conversation); err != nil {
 		return nil, nil, err
 	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
 	return cloneConversationFile(conversation), assigned, nil
+}
+
+// AppendEntriesWithMeta appends new entries and syncs state.json metadata in a
+// single lock acquisition, returning metadata (Entries may be nil on the fast
+// WAL path) and the assigned entries. Avoids reading or rewriting context.json
+// on long conversations.
+func (store *ConversationFileStore) AppendEntriesWithMeta(conversationID string, metaSource *ConversationFile, entries []HistoryEntry) (*ConversationFile, []HistoryEntry, error) {
+	if store == nil {
+		return nil, nil, fmt.Errorf("conversation file store is nil")
+	}
+	normalizedConversationID, err := validateConversationID(conversationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := os.MkdirAll(store.conversationDir(normalizedConversationID), historyDirPerm); err != nil {
+		return nil, nil, fmt.Errorf("create conversation directory: %w", err)
+	}
+	release, err := acquireConversationLock(store.lockPath(normalizedConversationID))
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+
+	if len(entries) > 0 && store.canFastAppendDeltaLocked(normalizedConversationID) {
+		meta, assigned, ok, fastErr := store.appendEntriesDeltaLocked(normalizedConversationID, metaSource, entries)
+		if fastErr != nil {
+			return nil, nil, fastErr
+		}
+		if ok {
+			store.updateCachedConversationMeta(normalizedConversationID, meta, assigned)
+			return cloneConversationMetaWithoutEntries(meta), assigned, nil
+		}
+	}
+
+	conversation, err := store.readConversationLocked(normalizedConversationID)
+	if err != nil {
+		return nil, nil, err
+	}
+	if conversation == nil {
+		conversation = &ConversationFile{
+			SchemaVersion:      conversationSchemaVersion,
+			ConversationID:     normalizedConversationID,
+			RootConversationID: normalizedConversationID,
+			NextTurnSeq:        1,
+			NextEntrySeq:       1,
+			Entries:            make([]HistoryEntry, 0, len(entries)+16),
+			CreatedAt:          time.Now().UTC(),
+		}
+		alias, err := modeAlias(agentv1.AgentMode_AGENT_MODE_AGENT)
+		if err != nil {
+			return nil, nil, err
+		}
+		conversation.Mode = alias
+	}
+	var assigned []HistoryEntry
+	if len(entries) > 0 {
+		assigned = appendEntriesInPlace(conversation, entries)
+	}
+	if metaSource != nil {
+		mergeConversationMetadataPreservingRuntime(conversation, metaSource)
+	}
+	deriveConversationLoopState(conversation)
+	if len(entries) > 0 {
+		if err := store.writeConversationLocked(normalizedConversationID, conversation); err != nil {
+			return nil, nil, err
+		}
+	} else {
+		if err := store.writeConversationMetaLocked(normalizedConversationID, conversation); err != nil {
+			return nil, nil, err
+		}
+	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
+	return cloneConversationMetaWithoutEntries(conversation), assigned, nil
 }
 
 // AppendEntriesConditionally 在会话锁内「先读后决策再追加」。
@@ -235,6 +512,7 @@ func (store *ConversationFileStore) AppendEntriesConditionally(conversationID st
 	if err := store.writeConversationLocked(normalizedConversationID, conversation); err != nil {
 		return false, err
 	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
 	return true, nil
 }
 
@@ -254,6 +532,21 @@ func (store *ConversationFileStore) SaveConversationWithEntries(conversationID s
 		return nil, err
 	}
 	defer release()
+
+	if len(entries) > 0 && source != nil && len(source.Entries) > 0 && store.canFastAppendDeltaLocked(normalizedConversationID) {
+		meta, assigned, ok, fastErr := store.appendEntriesDeltaLocked(normalizedConversationID, source, resetEntrySequences(entries))
+		if fastErr != nil {
+			return nil, fastErr
+		}
+		if ok {
+			result := cloneConversationFile(meta)
+			result.Entries = make([]HistoryEntry, 0, len(source.Entries)+len(assigned))
+			result.Entries = append(result.Entries, source.Entries...)
+			result.Entries = append(result.Entries, assigned...)
+			store.storeCachedConversation(normalizedConversationID, result)
+			return cloneConversationFile(result), nil
+		}
+	}
 
 	conversation, err := store.readConversationLocked(normalizedConversationID)
 	if err != nil {
@@ -276,10 +569,12 @@ func (store *ConversationFileStore) SaveConversationWithEntries(conversationID s
 	if err := store.writeConversationLocked(normalizedConversationID, conversation); err != nil {
 		return nil, err
 	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
 	return cloneConversationFile(conversation), nil
 }
 
 // UpdateConversationMeta 更新 state.json；context.json 保持不变。
+// 仅读写 ~10KB 的 state.json，不读取/反序列化可能上百 MB 的 context.json。
 func (store *ConversationFileStore) UpdateConversationMeta(conversationID string, update func(*ConversationFile) error) (*ConversationFile, error) {
 	if store == nil {
 		return nil, fmt.Errorf("conversation file store is nil")
@@ -297,7 +592,7 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 	}
 	defer release()
 
-	conversation, err := store.readConversationLocked(normalizedConversationID)
+	conversation, err := store.readConversationMetaLocked(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -308,7 +603,6 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 			RootConversationID: normalizedConversationID,
 			NextTurnSeq:        1,
 			NextEntrySeq:       1,
-			Entries:            make([]HistoryEntry, 0, 16),
 			CreatedAt:          time.Now().UTC(),
 		}
 	}
@@ -317,9 +611,10 @@ func (store *ConversationFileStore) UpdateConversationMeta(conversationID string
 			return nil, err
 		}
 	}
-	if err := store.writeConversationMetaLocked(normalizedConversationID, conversation); err != nil {
+	if err := store.writeConversationMetaOnlyLocked(normalizedConversationID, conversation); err != nil {
 		return nil, err
 	}
+	store.updateCachedConversationMeta(normalizedConversationID, conversation, nil)
 	return cloneConversationFile(conversation), nil
 }
 
@@ -341,7 +636,7 @@ func (store *ConversationFileStore) ReplaceEntries(conversationID string, entrie
 	}
 	defer release()
 
-	conversation, err := store.readConversationLocked(normalizedConversationID)
+	conversation, err := store.readConversationMetaLocked(normalizedConversationID)
 	if err != nil {
 		return nil, err
 	}
@@ -369,6 +664,7 @@ func (store *ConversationFileStore) ReplaceEntries(conversationID string, entrie
 	if err := store.writeConversationLocked(normalizedConversationID, conversation); err != nil {
 		return nil, err
 	}
+	store.storeCachedConversation(normalizedConversationID, conversation)
 	return cloneConversationFile(conversation), nil
 }
 
@@ -448,7 +744,7 @@ func (store *ConversationFileStore) mutateConversation(conversationID string, cr
 	return cloneConversationFile(conversation), nil
 }
 
-func (store *ConversationFileStore) readConversationLocked(conversationID string) (*ConversationFile, error) {
+func (store *ConversationFileStore) readConversationMetaLocked(conversationID string) (*ConversationFile, error) {
 	stateBody, err := os.ReadFile(store.statePath(conversationID))
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -458,35 +754,225 @@ func (store *ConversationFileStore) readConversationLocked(conversationID string
 	}
 	var conversation ConversationFile
 	if err := json.Unmarshal(stateBody, &conversation); err != nil {
-		// 损坏的 state 不能把会话永久卡死：隔离坏文件后按“会话不存在”处理，
-		// 下一回合从 Cursor 客户端带来的 conversation_state 重建。
 		quarantineCorruptHistoryFile(store.statePath(conversationID), err)
 		return nil, nil
+	}
+	conversation.SchemaVersion = conversationSchemaVersion
+	if strings.TrimSpace(conversation.ConversationID) == "" {
+		conversation.ConversationID = conversationID
+	}
+	if strings.TrimSpace(conversation.RootConversationID) == "" {
+		conversation.RootConversationID = conversation.ConversationID
+	}
+	if conversation.NextTurnSeq <= 0 {
+		conversation.NextTurnSeq = 1
+	}
+	if conversation.NextEntrySeq <= 0 {
+		conversation.NextEntrySeq = 1
+	}
+	conversation.AgentTranscriptsFolder = normalizeAgentTranscriptsFolder(conversation.AgentTranscriptsFolder)
+	return &conversation, nil
+}
+
+func (store *ConversationFileStore) readConversationLocked(conversationID string) (*ConversationFile, error) {
+	conversation, err := store.readConversationMetaLocked(conversationID)
+	if err != nil || conversation == nil {
+		return conversation, err
 	}
 	context, err := store.readContextLocked(conversationID)
 	if err != nil {
 		return nil, err
 	}
 	conversation.Entries = context
-	normalizeLoadedConversation(conversationID, &conversation)
-	return &conversation, nil
+	normalizeLoadedConversation(conversationID, conversation)
+	return conversation, nil
 }
 
 func (store *ConversationFileStore) readContextLocked(conversationID string) ([]HistoryEntry, error) {
+	var items []HistoryEntry
 	body, err := os.ReadFile(store.contextPath(conversationID))
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
+		if !errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("read conversation context: %w", err)
+		}
+		items = make([]HistoryEntry, 0, 16)
+	} else {
+		var context conversationContextFile
+		if err := json.Unmarshal(body, &context); err != nil {
+			// 同 state：隔离坏 context，按空历史继续，客户端状态会重新导入。
+			quarantineCorruptHistoryFile(store.contextPath(conversationID), err)
+			_ = os.Remove(store.contextDeltaPath(conversationID))
 			return make([]HistoryEntry, 0, 16), nil
 		}
-		return nil, fmt.Errorf("read conversation context: %w", err)
+		items = append([]HistoryEntry(nil), context.Items...)
 	}
-	var context conversationContextFile
-	if err := json.Unmarshal(body, &context); err != nil {
-		// 同 state：隔离坏 context，按空历史继续，客户端状态会重新导入。
-		quarantineCorruptHistoryFile(store.contextPath(conversationID), err)
-		return make([]HistoryEntry, 0, 16), nil
+	deltaItems, deltaErr := store.readContextDeltaLocked(conversationID)
+	if deltaErr != nil {
+		return nil, deltaErr
 	}
-	return append([]HistoryEntry(nil), context.Items...), nil
+	if len(deltaItems) == 0 {
+		return items, nil
+	}
+	baseMaxSeq := int64(0)
+	for _, entry := range items {
+		if entry.Seq > baseMaxSeq {
+			baseMaxSeq = entry.Seq
+		}
+	}
+	for _, entry := range deltaItems {
+		if entry.Seq > 0 && entry.Seq <= baseMaxSeq {
+			continue
+		}
+		if entry.Seq > baseMaxSeq {
+			baseMaxSeq = entry.Seq
+		}
+		items = append(items, entry)
+	}
+	return items, nil
+}
+
+func (store *ConversationFileStore) readContextDeltaLocked(conversationID string) ([]HistoryEntry, error) {
+	path := store.contextDeltaPath(conversationID)
+	file, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("open conversation context delta: %w", err)
+	}
+	defer file.Close()
+
+	reader := bufio.NewReaderSize(file, 64*1024)
+	items := make([]HistoryEntry, 0, 32)
+	for {
+		line, readErr := reader.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var entry HistoryEntry
+			if unmarshalErr := json.Unmarshal(trimmed, &entry); unmarshalErr != nil {
+				// Ignore a torn trailing line from an unclean crash without bricking the whole chat.
+				if readErr == io.EOF {
+					logger.Warnf("forwarder ignored torn trailing delta line path=%s err=%v", path, unmarshalErr)
+					break
+				}
+				logger.Warnf("forwarder skipped corrupt delta line path=%s err=%v", path, unmarshalErr)
+			} else {
+				items = append(items, entry)
+			}
+		}
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return nil, fmt.Errorf("read conversation context delta: %w", readErr)
+		}
+	}
+	return items, nil
+}
+
+func (store *ConversationFileStore) canFastAppendDeltaLocked(conversationID string) bool {
+	if !store.incrementalPersistEnabled() {
+		return false
+	}
+	ctxSig := statFileSignature(store.contextPath(conversationID))
+	if !ctxSig.Exists || ctxSig.Size == 0 {
+		return false
+	}
+	stateSig := statFileSignature(store.statePath(conversationID))
+	return stateSig.Exists && stateSig.Size > 0
+}
+
+func (store *ConversationFileStore) appendEntriesDeltaLocked(conversationID string, metaSource *ConversationFile, entries []HistoryEntry) (*ConversationFile, []HistoryEntry, bool, error) {
+	meta, err := store.readConversationMetaLocked(conversationID)
+	if err != nil || meta == nil {
+		return nil, nil, false, err
+	}
+	// Require a valid initialized baseline in state.json (NextEntrySeq > 1) so
+	// sequence numbers stay strictly monotonic with context.json.
+	if meta.NextEntrySeq <= 1 || meta.ContextVersion <= 0 {
+		return nil, nil, false, nil
+	}
+	assigned := appendEntriesMetaOnlyInPlace(meta, entries)
+	if metaSource != nil {
+		mergeConversationMetadataPreservingRuntime(meta, metaSource)
+	}
+	if err := applyStructuredStateDelta(meta, assigned); err != nil {
+		return nil, nil, false, err
+	}
+	applyLoopStateDelta(meta, assigned)
+	if meta.AgentTranscriptsFolder == "" {
+		meta.AgentTranscriptsFolder = agentTranscriptsFolderFromEntries(assigned)
+	}
+	if err := store.appendContextDeltaLocked(conversationID, assigned); err != nil {
+		return nil, nil, false, err
+	}
+	if err := store.writeConversationMetaOnlyLocked(conversationID, meta); err != nil {
+		return nil, nil, false, err
+	}
+	store.syncCursorTranscriptDeltaBestEffort(conversationID, meta, assigned)
+	return meta, assigned, true, nil
+}
+
+func (store *ConversationFileStore) appendContextDeltaLocked(conversationID string, entries []HistoryEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	path := store.contextDeltaPath(conversationID)
+	if err := os.MkdirAll(filepath.Dir(path), historyDirPerm); err != nil {
+		return fmt.Errorf("create conversation delta directory: %w", err)
+	}
+	var buf bytes.Buffer
+	for _, entry := range entries {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return fmt.Errorf("marshal delta entry: %w", err)
+		}
+		buf.Write(encoded)
+		buf.WriteByte('\n')
+	}
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_APPEND, historyFilePerm)
+	if err != nil {
+		return fmt.Errorf("open context delta file: %w", err)
+	}
+	if _, err := file.Write(buf.Bytes()); err != nil {
+		_ = file.Close()
+		return fmt.Errorf("write context delta file: %w", err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close context delta file: %w", err)
+	}
+	return nil
+}
+
+func (store *ConversationFileStore) writeConversationMetaOnlyLocked(conversationID string, conversation *ConversationFile) error {
+	if conversation == nil {
+		return fmt.Errorf("conversation is nil")
+	}
+	conversation.SchemaVersion = conversationSchemaVersion
+	if strings.TrimSpace(conversation.ConversationID) == "" {
+		conversation.ConversationID = conversationID
+	}
+	if strings.TrimSpace(conversation.RootConversationID) == "" {
+		conversation.RootConversationID = conversation.ConversationID
+	}
+	if conversation.NextTurnSeq <= 0 {
+		conversation.NextTurnSeq = 1
+	}
+	if conversation.NextEntrySeq <= 0 {
+		conversation.NextEntrySeq = 1
+	}
+	if conversation.CreatedAt.IsZero() {
+		conversation.CreatedAt = time.Now().UTC()
+	}
+	if conversation.UpdatedAt.IsZero() {
+		conversation.UpdatedAt = conversation.CreatedAt
+	}
+	if conversation.ContextVersion <= 0 && conversation.NextEntrySeq > 1 {
+		conversation.ContextVersion = conversation.NextEntrySeq - 1
+	}
+	metadata := cloneConversationMetaWithoutEntries(conversation)
+	metadata.SchemaVersion = conversationSchemaVersion
+	return writeJSONFileAtomic(store.statePath(conversationID), metadata)
 }
 
 // quarantineCorruptHistoryFile 把无法解析的历史文件改名保留为 .corrupt-<unix时间戳>。
@@ -548,7 +1034,36 @@ func (store *ConversationFileStore) writeContextLocked(conversationID string, co
 		UpdatedAt:      time.Now().UTC(),
 		Items:          append([]HistoryEntry(nil), conversation.Entries...),
 	}
-	return writeJSONFileAtomic(store.contextPath(conversationID), context)
+	if err := writeJSONFileAtomic(store.contextPath(conversationID), context); err != nil {
+		return err
+	}
+	// A full context.json rewrite supersedes any previous append-only WAL.
+	if err := os.Remove(store.contextDeltaPath(conversationID)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("remove superseded context delta: %w", err)
+	}
+	return nil
+}
+
+func (store *ConversationFileStore) syncCursorTranscriptDeltaBestEffort(conversationID string, meta *ConversationFile, entries []HistoryEntry) {
+	if store == nil || meta == nil || len(entries) == 0 {
+		return
+	}
+	folder := normalizeAgentTranscriptsFolder(meta.AgentTranscriptsFolder)
+	if folder == "" {
+		return
+	}
+	appended, err := appendCursorTranscriptDelta(folder, conversationID, entries)
+	if err != nil {
+		logger.Errorf("forwarder transcript delta sync failed conversation_id=%s err=%v", strings.TrimSpace(conversationID), err)
+		return
+	}
+	if appended {
+		return
+	}
+	// Transcript file did not exist yet; create it once from the full conversation.
+	if full, loadErr := store.readConversationLocked(conversationID); loadErr == nil && full != nil {
+		store.syncCursorTranscriptBestEffort(conversationID, full)
+	}
 }
 
 func (store *ConversationFileStore) syncCursorTranscriptBestEffort(conversationID string, conversation *ConversationFile) {
@@ -755,8 +1270,103 @@ func (store *ConversationFileStore) contextPath(conversationID string) string {
 	return filepath.Join(store.conversationDir(conversationID), conversationContextFileName)
 }
 
+func (store *ConversationFileStore) contextDeltaPath(conversationID string) string {
+	return filepath.Join(store.conversationDir(conversationID), conversationContextDeltaFileName)
+}
+
 func (store *ConversationFileStore) lockPath(conversationID string) string {
 	return filepath.Join(store.conversationDir(conversationID), "conversation.lock")
+}
+
+func appendEntriesMetaOnlyInPlace(conversation *ConversationFile, entries []HistoryEntry) []HistoryEntry {
+	if conversation == nil || len(entries) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	assigned := make([]HistoryEntry, 0, len(entries))
+	maxTurnSeq := conversation.NextTurnSeq - 1
+	maxEntrySeq := conversation.ContextVersion
+	for _, entry := range entries {
+		next := entry
+		if next.CreatedAt.IsZero() {
+			next.CreatedAt = now
+		}
+		if next.Seq <= 0 {
+			next.Seq = conversation.NextEntrySeq
+			conversation.NextEntrySeq++
+		} else if next.Seq >= conversation.NextEntrySeq {
+			conversation.NextEntrySeq = next.Seq + 1
+		}
+		if next.Seq > maxEntrySeq {
+			maxEntrySeq = next.Seq
+		}
+		if next.TurnSeq > maxTurnSeq {
+			maxTurnSeq = next.TurnSeq
+		}
+		assigned = append(assigned, next)
+	}
+	if maxTurnSeq+1 > conversation.NextTurnSeq {
+		conversation.NextTurnSeq = maxTurnSeq + 1
+	}
+	if conversation.CreatedAt.IsZero() {
+		conversation.CreatedAt = now
+	}
+	conversation.UpdatedAt = now
+	if maxEntrySeq > conversation.ContextVersion {
+		conversation.ContextVersion = maxEntrySeq
+	}
+	return assigned
+}
+
+func applyLoopStateDelta(conversation *ConversationFile, entries []HistoryEntry) {
+	if conversation == nil || len(entries) == 0 {
+		return
+	}
+	conversation.SchemaVersion = conversationSchemaVersion
+	for index := len(entries) - 1; index >= 0; index-- {
+		if reqID := strings.TrimSpace(entries[index].RequestID); reqID != "" {
+			conversation.CurrentRequestID = reqID
+			if entries[index].TurnSeq > 0 {
+				conversation.CurrentTurnSeq = entries[index].TurnSeq
+			}
+			conversation.CurrentLoopID = fmt.Sprintf("%d:%s", conversation.CurrentTurnSeq, reqID)
+			break
+		}
+	}
+	if strings.TrimSpace(conversation.CurrentRequestID) == "" {
+		return
+	}
+	status := deriveRequestLoopStatus(entries, conversation.CurrentRequestID, conversation.CurrentTurnSeq, conversation.CurrentLoopStatus)
+	if strings.TrimSpace(status) != "" {
+		conversation.CurrentLoopStatus = status
+	}
+}
+
+// mergeConversationMetadataPreservingRuntime copies caller metadata onto target
+// without letting an in-memory NextEntrySeq/ContextVersion advance ahead of what
+// was actually assigned on disk, and preserves existing cached plan/todos when
+// the caller snapshot did not populate them.
+func mergeConversationMetadataPreservingRuntime(target *ConversationFile, source *ConversationFile) {
+	if target == nil || source == nil {
+		return
+	}
+	savedNextEntrySeq := target.NextEntrySeq
+	savedContextVersion := target.ContextVersion
+	savedPlanText := target.CurrentPlanText
+	savedPlans := target.CurrentPlans
+	savedTodos := target.CurrentTodos
+	mergeConversationMetadata(target, source)
+	target.NextEntrySeq = savedNextEntrySeq
+	target.ContextVersion = savedContextVersion
+	if strings.TrimSpace(target.CurrentPlanText) == "" && strings.TrimSpace(savedPlanText) != "" {
+		target.CurrentPlanText = savedPlanText
+	}
+	if len(target.CurrentPlans) == 0 && len(savedPlans) > 0 {
+		target.CurrentPlans = savedPlans
+	}
+	if len(target.CurrentTodos) == 0 && len(savedTodos) > 0 {
+		target.CurrentTodos = savedTodos
+	}
 }
 
 func appendEntriesInPlace(conversation *ConversationFile, entries []HistoryEntry) []HistoryEntry {
@@ -916,9 +1526,14 @@ func writeJSONFileAtomic(path string, payload any) error {
 	if err != nil {
 		return fmt.Errorf("marshal json: %w", err)
 	}
-	var pretty bytes.Buffer
-	if err := json.Indent(&pretty, data, "", "  "); err == nil {
-		data = pretty.Bytes()
+	// Only pretty-print small metadata files (e.g. state.json ~10 KB).
+	// Calling json.Indent on multi-megabyte context.json allocates a huge extra
+	// buffer and burns seconds of CPU with zero functional benefit.
+	if len(data) <= jsonPrettyIndentMaxBytes {
+		var pretty bytes.Buffer
+		if err := json.Indent(&pretty, data, "", "  "); err == nil {
+			data = pretty.Bytes()
+		}
 	}
 	file, tempPath, err := openUniqueArtifactTempFile(path)
 	if err != nil {
@@ -959,6 +1574,15 @@ func cloneConversationFile(conversation *ConversationFile) *ConversationFile {
 	if conversation == nil {
 		return nil
 	}
+	cloned := cloneConversationMetaWithoutEntries(conversation)
+	cloned.Entries = append([]HistoryEntry(nil), conversation.Entries...)
+	return cloned
+}
+
+func cloneConversationMetaWithoutEntries(conversation *ConversationFile) *ConversationFile {
+	if conversation == nil {
+		return nil
+	}
 	cloned := *conversation
 	cloned.CurrentPlans = clonePlanRegistryEntries(conversation.CurrentPlans)
 	cloned.MCPTools = cloneMCPToolDefinitions(conversation.MCPTools)
@@ -966,7 +1590,8 @@ func cloneConversationFile(conversation *ConversationFile) *ConversationFile {
 	cloned.ImportedTurnIDs = cloneByteSlices(conversation.ImportedTurnIDs)
 	cloned.LatestRequestPrefix = cloneConversationRequestPrefix(conversation.LatestRequestPrefix)
 	cloned.LastProviderCall = cloneConversationProviderCall(conversation.LastProviderCall)
-	cloned.Entries = append([]HistoryEntry(nil), conversation.Entries...)
+	cloned.LastActivatedSkills = cloneStringSlice(conversation.LastActivatedSkills)
+	cloned.Entries = nil
 	return &cloned
 }
 

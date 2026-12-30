@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"sort"
@@ -39,12 +40,54 @@ func projectConversationStructuredState(conversation *ConversationFile) (structu
 	if conversation == nil {
 		return state, nil
 	}
-	for _, entry := range checkpointProjectionEntries(conversation.Entries) {
+	if err := applyStructuredStateEntries(&state, checkpointProjectionEntries(conversation.Entries)); err != nil {
+		return structuredConversationState{}, err
+	}
+	return state, nil
+}
+
+// mayContainStructuredStateToolCall avoids json.Unmarshal + protojson.Unmarshal
+// and avoids scanning megabytes of Shell/Read output for the ~99.9% of
+// tool_result entries that cannot carry CreatePlanToolCall or UpdateTodosToolCall.
+func mayContainStructuredStateToolCall(payload []byte) bool {
+	if len(payload) == 0 {
+		return false
+	}
+	// Fast O(1) header check: toolResultEntryPayload always serializes
+	// tool_call_id and tool_name at the start of the JSON object.
+	head := payload
+	if len(head) > 256 {
+		head = head[:256]
+	}
+	const key = `"tool_name":"`
+	if idx := bytes.Index(head, []byte(key)); idx >= 0 {
+		rest := head[idx+len(key):]
+		if end := bytes.IndexByte(rest, '"'); end > 0 {
+			name := string(rest[:end])
+			switch name {
+			case "CreatePlan", "TodoWrite", "UpdateTodos":
+				return true
+			default:
+				return false
+			}
+		}
+	}
+	return bytes.Contains(payload, []byte("createPlanToolCall")) ||
+		bytes.Contains(payload, []byte("create_plan_tool_call")) ||
+		bytes.Contains(payload, []byte("updateTodosToolCall")) ||
+		bytes.Contains(payload, []byte("update_todos_tool_call"))
+}
+
+func applyStructuredStateEntries(state *structuredConversationState, entries []HistoryEntry) error {
+	if state == nil || len(entries) == 0 {
+		return nil
+	}
+	for _, entry := range entries {
 		switch strings.TrimSpace(entry.Kind) {
 		case "runtime_state":
 			var payload runtimeStateEntryPayload
 			if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-				return structuredConversationState{}, fmt.Errorf("decode runtime_state entry: %w", err)
+				return fmt.Errorf("decode runtime_state entry: %w", err)
 			}
 			if strings.TrimSpace(payload.PlanText) != "" {
 				state.PlanText = strings.TrimSpace(payload.PlanText)
@@ -59,19 +102,22 @@ func projectConversationStructuredState(conversation *ConversationFile) (structu
 			}
 			continue
 		case "tool_result":
+			if !mayContainStructuredStateToolCall(entry.Payload) {
+				continue
+			}
 		default:
 			continue
 		}
 		var payload toolResultEntryPayload
 		if err := json.Unmarshal(entry.Payload, &payload); err != nil {
-			return structuredConversationState{}, fmt.Errorf("decode structured state tool_result: %w", err)
+			return fmt.Errorf("decode structured state tool_result: %w", err)
 		}
 		if len(payload.ToolCall) == 0 {
 			continue
 		}
 		toolCall := &agentv1.ToolCall{}
 		if err := protojson.Unmarshal(normalizeLegacyShellToolCallPayload(payload.ToolCall), toolCall); err != nil {
-			return structuredConversationState{}, fmt.Errorf("decode structured state tool_call: %w", err)
+			return fmt.Errorf("decode structured state tool_call: %w", err)
 		}
 		entryTime := entry.CreatedAt
 		switch item := toolCall.GetTool().(type) {
@@ -89,7 +135,7 @@ func projectConversationStructuredState(conversation *ConversationFile) (structu
 			state.Plans = upsertCurrentPlanRegistryEntry(state.Plans, planURI)
 			todos, err := normalizeTodoItems(flattenCreatePlanTodos(createPlanToolCall.GetArgs()), entryTime, false)
 			if err != nil {
-				return structuredConversationState{}, err
+				return err
 			}
 			state.Todos = todos
 			state.HasTodos = true
@@ -101,19 +147,61 @@ func projectConversationStructuredState(conversation *ConversationFile) (structu
 			success := updateTodosToolCall.GetResult().GetSuccess()
 			todos, err := normalizeTodoItems(success.GetTodos(), entryTime, false)
 			if err != nil {
-				return structuredConversationState{}, err
+				return err
 			}
 			if !success.GetWasMerge() && len(missingActiveTodoReplacementIDs(state.Todos, todos)) > 0 {
 				todos, err = mergeTodoItems(state.Todos, todos, entryTime)
 				if err != nil {
-					return structuredConversationState{}, err
+					return err
 				}
 			}
 			state.Todos = todos
 			state.HasTodos = true
 		}
 	}
-	return state, nil
+	return nil
+}
+
+// applyStructuredStateDelta updates conversation's cached plan/todo metadata
+// from only newly appended entries in O(len(entries)), without scanning prior history.
+func applyStructuredStateDelta(conversation *ConversationFile, entries []HistoryEntry) error {
+	if conversation == nil || len(entries) == 0 {
+		return nil
+	}
+	hasCandidate := false
+	for _, entry := range entries {
+		kind := strings.TrimSpace(entry.Kind)
+		if kind == "runtime_state" || (kind == "tool_result" && mayContainStructuredStateToolCall(entry.Payload)) {
+			hasCandidate = true
+			break
+		}
+	}
+	if !hasCandidate {
+		return nil
+	}
+	state := structuredConversationState{
+		PlanText: strings.TrimSpace(conversation.CurrentPlanText),
+		HasPlan:  strings.TrimSpace(conversation.CurrentPlanText) != "",
+		Plans:    clonePlanRegistryEntries(conversation.CurrentPlans),
+		Todos:    cloneTodoItems(conversation.CurrentTodos),
+		HasTodos: len(conversation.CurrentTodos) > 0,
+	}
+	if err := applyStructuredStateEntries(&state, entries); err != nil {
+		return err
+	}
+	conversation.CurrentPlanText = ""
+	conversation.CurrentPlans = nil
+	conversation.CurrentTodos = nil
+	if state.HasPlan && strings.TrimSpace(state.PlanText) != "" {
+		conversation.CurrentPlanText = strings.TrimSpace(state.PlanText)
+	}
+	if len(state.Plans) > 0 {
+		conversation.CurrentPlans = clonePlanRegistryEntries(state.Plans)
+	}
+	if state.HasTodos && len(state.Todos) > 0 {
+		conversation.CurrentTodos = cloneTodoItems(state.Todos)
+	}
+	return nil
 }
 
 func refreshConversationRuntimeState(conversation *ConversationFile) error {

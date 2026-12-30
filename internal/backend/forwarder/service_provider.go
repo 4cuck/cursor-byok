@@ -130,23 +130,61 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		service.setTurnPhase(stream, TurnPhaseFailed)
 		return service.failStream(stream, "unknown", err)
 	}
-	conversation, err = service.persistDerivedPromptContexts(stream, conversationID, requestID, conversation, mode, latestUserText)
-	if err != nil {
-		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
-	}
-	compiled, err := service.compiler.Compile(conversation, mode, latestUserText, modelName, customSystemPrompt)
-	if err != nil {
-		service.setTurnPhase(stream, TurnPhaseFailed)
-		return service.failStream(stream, "unknown", err)
-	}
-	compiled = guardCompiledConversationForProvider(compiled)
-	canonicalConversation := conversation
-	canonicalCompiled := compiled
 	_, manualCompactionRequested := streamManualCompactionDirective(stream)
 	cursorAccountSavedState := !manualCompactionRequested &&
 		service.cursorAccountModel(modelID) &&
 		modeladapter.HasCursorAccountState(conversationID)
+	perfCfg := service.longChatPerformance()
+	cursorFastPath := cursorAccountSavedState && perfCfg.CursorFastPathEnabled
+
+	var compiled CompiledConversation
+	var canonicalCompiled CompiledConversation
+	canonicalCompiledReady := false
+	var cursorFallbackMessages func() ([]modeladapter.Message, error)
+
+	if cursorFastPath {
+		// Cursor's cloud server already owns the full conversation checkpoint.
+		// Compile only the current turn's entries (user message, images,
+		// commands, background notices, or active-turn tool results) instead of
+		// walking hundreds of megabytes of local history on every turn.
+		currentTurnConv := currentTurnOnlyConversation(conversation)
+		compiled, err = service.compiler.Compile(currentTurnConv, mode, latestUserText, modelName, customSystemPrompt)
+		if err != nil {
+			service.setTurnPhase(stream, TurnPhaseFailed)
+			return service.failStream(stream, "unknown", err)
+		}
+		compiled = guardCompiledConversationForProvider(compiled)
+		canonicalCompiled = compiled
+		// Lazy full-history fallback: only invoked if Cursor rejects the saved
+		// upstream checkpoint and needs synthesized RootPromptMessagesJson.
+		fallbackConv := conversation
+		fallbackMode := mode
+		fallbackUserText := latestUserText
+		fallbackModelName := modelName
+		fallbackCustomPrompt := customSystemPrompt
+		cursorFallbackMessages = func() ([]modeladapter.Message, error) {
+			fullCompiled, compileErr := service.compiler.Compile(fallbackConv, fallbackMode, fallbackUserText, fallbackModelName, fallbackCustomPrompt)
+			if compileErr != nil {
+				return nil, compileErr
+			}
+			return guardCompiledConversationForProvider(fullCompiled).Messages, nil
+		}
+	} else {
+		conversation, err = service.persistDerivedPromptContexts(stream, conversationID, requestID, conversation, mode, latestUserText)
+		if err != nil {
+			service.setTurnPhase(stream, TurnPhaseFailed)
+			return service.failStream(stream, "unknown", err)
+		}
+		compiled, err = service.compiler.Compile(conversation, mode, latestUserText, modelName, customSystemPrompt)
+		if err != nil {
+			service.setTurnPhase(stream, TurnPhaseFailed)
+			return service.failStream(stream, "unknown", err)
+		}
+		compiled = guardCompiledConversationForProvider(compiled)
+		canonicalCompiled = compiled
+		canonicalCompiledReady = true
+	}
+	canonicalConversation := conversation
 	if cursorAccountSavedState {
 		if upstreamUsed := modeladapter.CursorAccountUsedTokens(conversationID); upstreamUsed > 0 {
 			canonicalConversation.TokenDetailsUsedTokens = upstreamUsed
@@ -180,7 +218,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		if reserveTokens <= 0 {
 			reserveTokens = compactionAutoReserveTokens
 		}
-		budgetTokens := autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+		budgetTokens := service.configuredAutoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
 		projectedCompiled, stats, changedEnough := compactActiveTurnToolResultsForBudget(conversation, compiled, budgetTokens)
 		if stats.ShortenedResults > 0 || stats.OmittedResults > 0 {
 			compiled = projectedCompiled
@@ -191,7 +229,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		}
 	}
 	// 大窗口下 provider usage 反映 projected 发送体积，UI/ canonical 体量更高时需同步压力标记，
-	// 否则 sidecar 有效时 90% 自动压缩不触发。64K 等小窗口测试场景不受影响。
+	// 否则 sidecar 有效时自动压缩不触发。64K 等小窗口测试场景不受影响。
 	// Cursor 账户模型在已有上游 checkpoint 时由 Cursor 服务端原生维护摘要与上下文窗口，
 	// 本地 context.json 不参与上游发送，不能把未压缩的本地历史强加为预检压缩压力。
 	if !cursorAccountSavedState {
@@ -222,11 +260,16 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		}
 	} else if upstreamUsed := modeladapter.CursorAccountUsedTokens(conversationID); upstreamUsed > 0 {
 		contextWindowTokens := compactionContextWindowSize(conversation)
-		// 对齐 Cursor IDE 阻塞/持久化阈值（95% 或剩余 <= 5,000 tokens）：
-		// 90%..95% 区间留给 Cursor 云端优先触发原生后台/自摘要；若到 95%（或切到更小窗口模型）
-		// 仍未压缩，本地兜底强制触发摘要，避免 context_length_exceeded。
-		budgetTokens := cursorBlockingCompactionBudgetTokens(contextWindowTokens)
+		// 默认对齐 Cursor IDE 阻塞/持久化阈值（95% 或剩余 <= 5,000 tokens）；
+		// 若用户在设置页显式配置了更低的自动压缩占比或绝对 token 上限，则按配置生效。
+		budgetTokens := service.configuredCursorCompactionBudgetTokens(contextWindowTokens)
 		if contextWindowTokens > 0 && budgetTokens > 0 && int64(upstreamUsed) >= budgetTokens {
+			if !canonicalCompiledReady {
+				if fullCompiled, compileErr := service.compiler.Compile(canonicalConversation, mode, latestUserText, modelName, customSystemPrompt); compileErr == nil {
+					canonicalCompiled = guardCompiledConversationForProvider(fullCompiled)
+					canonicalCompiledReady = true
+				}
+			}
 			overflowErr := compactionTerminalError{
 				code: compactionOverflowTerminalCode,
 				message: fmt.Sprintf(
@@ -408,6 +451,7 @@ func (service *Service) driveProvider(stream *ActiveStream) error {
 		// Set while the turn was started by finished background tasks and
 		// no pass has carried that news to Cursor yet.
 		providerRequest.CursorConversationAction = cursorWakeupActionOf(stream)
+		providerRequest.CursorFallbackMessages = cursorFallbackMessages
 	}
 	service.debug.LogProvider(context.Background(), requestID, conversationID, "provider_request_prepared", map[string]any{
 		"model_call_id":          strings.TrimSpace(modelCallID),
@@ -926,4 +970,39 @@ func currentStreamMode(stream *ActiveStream) agentv1.AgentMode {
 		return normalized
 	}
 	return stream.Mode
+}
+
+// currentTurnOnlyConversation returns a lightweight shallow copy containing
+// only entries belonging to the active turn. Used by the Cursor Account fast
+// path when Cursor's cloud server already owns the saved conversation checkpoint.
+func currentTurnOnlyConversation(conversation *ConversationFile) *ConversationFile {
+	if conversation == nil {
+		return nil
+	}
+	turnSeq := conversation.CurrentTurnSeq
+	if turnSeq <= 0 {
+		turnSeq = conversation.NextTurnSeq - 1
+	}
+	if turnSeq <= 0 || len(conversation.Entries) == 0 {
+		return conversation
+	}
+	// Walk backward from the tail because current turn entries sit at the end.
+	entries := conversation.Entries
+	start := len(entries)
+	for start > 0 && entries[start-1].TurnSeq == turnSeq {
+		start--
+	}
+	shallow := *conversation
+	if start < len(entries) {
+		shallow.Entries = entries[start:]
+	} else {
+		var current []HistoryEntry
+		for _, entry := range entries {
+			if entry.TurnSeq == turnSeq {
+				current = append(current, entry)
+			}
+		}
+		shallow.Entries = current
+	}
+	return &shallow
 }

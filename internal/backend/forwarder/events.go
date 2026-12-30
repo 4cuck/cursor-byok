@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 
+	"google.golang.org/protobuf/encoding/protowire"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -394,22 +395,57 @@ func trimCheckpointForWire(state *agentv1.ConversationStateStructure, maxBytes i
 
 	// Keep the newest serialized blobs. Each blob is an atomic protobuf
 	// payload, so never cut an individual element in the middle.
-	for proto.Size(state) > maxBytes && len(state.RootPromptMessagesJson) > 0 {
-		state.RootPromptMessagesJson = state.RootPromptMessagesJson[1:]
+	// Subtract each dropped repeated-bytes element's exact wire size in O(N)
+	// instead of calling proto.Size(state) inside the loop (which is O(N^2)).
+	const (
+		rootPromptMessagesFieldNum = protowire.Number(1)
+		turnsFieldNum              = protowire.Number(8)
+	)
+	currentSize := proto.Size(state)
+	if currentSize > maxBytes && len(state.RootPromptMessagesJson) > 0 {
+		tagSize := protowire.SizeTag(rootPromptMessagesFieldNum)
+		drop := 0
+		for drop < len(state.RootPromptMessagesJson) && currentSize > maxBytes {
+			currentSize -= tagSize + protowire.SizeBytes(len(state.RootPromptMessagesJson[drop]))
+			drop++
+		}
+		if drop > 0 {
+			state.RootPromptMessagesJson = state.RootPromptMessagesJson[drop:]
+		}
+		currentSize = proto.Size(state)
+		for currentSize > maxBytes && len(state.RootPromptMessagesJson) > 0 {
+			state.RootPromptMessagesJson = state.RootPromptMessagesJson[1:]
+			currentSize = proto.Size(state)
+		}
 	}
-	for proto.Size(state) > maxBytes && len(state.Turns) > 0 {
-		state.Turns = state.Turns[1:]
+	if currentSize > maxBytes && len(state.Turns) > 0 {
+		tagSize := protowire.SizeTag(turnsFieldNum)
+		drop := 0
+		for drop < len(state.Turns) && currentSize > maxBytes {
+			currentSize -= tagSize + protowire.SizeBytes(len(state.Turns[drop]))
+			drop++
+		}
+		if drop > 0 {
+			state.Turns = state.Turns[drop:]
+		}
+		currentSize = proto.Size(state)
+		for currentSize > maxBytes && len(state.Turns) > 0 {
+			state.Turns = state.Turns[1:]
+			currentSize = proto.Size(state)
+		}
 	}
-	if proto.Size(state) > maxBytes {
+	if currentSize > maxBytes {
 		state.RootPromptMessagesJson = nil
+		currentSize = proto.Size(state)
 	}
-	if proto.Size(state) > maxBytes {
+	if currentSize > maxBytes {
 		state.Turns = nil
+		currentSize = proto.Size(state)
 	}
 
 	// A single oversized blob can still exceed the budget. Preserve live UI
 	// state and remove only replay payloads in that case.
-	if proto.Size(state) > maxBytes {
+	if currentSize > maxBytes {
 		state.Summary = nil
 		state.SummaryArchive = nil
 		state.Plan = nil

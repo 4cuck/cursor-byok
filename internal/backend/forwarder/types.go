@@ -278,10 +278,14 @@ type ActiveStream struct {
 	// 用于同一 turn 多次 provider pass 时去重（摘要每轮只发一次，内容取最终快照）。
 	SummaryEmittedTurn int64
 	// Wire-level checkpoint dedupe/rate limiting; persisted history is untouched.
+	CheckpointBuildMu             sync.Mutex
 	LastCheckpointWireHash        string
 	LastCheckpointSentAt          time.Time
 	CheckpointPublishTimer        *time.Timer
 	CheckpointPublishPending      bool
+	LastCheckpointTokenVersion    int64
+	LastCheckpointTokenModelID    string
+	LastCheckpointTokenDetails    *agentv1.ConversationTokenDetails
 	PendingCompaction             *PendingCompaction
 	PendingCheckpointBlobWrites   map[uint32]pendingCheckpointBlobWrite
 	PendingCheckpointBlobRequests map[string]uint32
@@ -444,7 +448,9 @@ type checkpointTerminalAction struct {
 type pendingCheckpointPublish struct {
 	Revision       uint64
 	State          *agentv1.ConversationStateStructure
+	WireMessage    *agentv1.AgentServerMessage
 	Required       map[string]struct{}
+	Remaining      map[string]struct{}
 	TerminalAction checkpointTerminalAction
 }
 
@@ -523,6 +529,9 @@ type ProviderRequest struct {
 	// when a background task finished. A Cursor account turn sends it to
 	// Cursor's server as it is (background_task_wakeup.go).
 	CursorConversationAction *agentv1.ConversationAction
+	// CursorFallbackMessages lazily compiles full conversation history only if
+	// Cursor rejects a saved upstream checkpoint during a fast-path turn.
+	CursorFallbackMessages func() ([]modeladapter.Message, error)
 }
 
 type ProviderGateway interface {

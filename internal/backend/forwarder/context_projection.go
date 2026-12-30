@@ -100,14 +100,19 @@ func contextProjectionRequestDiagnostics(executionKind string, conversation *Con
 	if state != nil {
 		mode = contextProjectionStateMode(state)
 	}
+	beforeTokens := estimateCompiledPromptTokens(before)
+	afterTokens := beforeTokens
+	if state != nil || len(before.Messages) != len(after.Messages) || len(before.Tools) != len(after.Tools) {
+		afterTokens = estimateCompiledPromptTokens(after)
+	}
 	fields := map[string]any{
 		"execution_kind":         strings.TrimSpace(executionKind),
 		"mode":                   mode,
 		"sidecar_hit":            sidecarHit,
 		"context_window_tokens":  contextWindowTokens,
 		"reserve_tokens":         reserveTokens,
-		"input_tokens_before":    estimateCompiledPromptTokens(before),
-		"input_tokens_after":     estimateCompiledPromptTokens(after),
+		"input_tokens_before":    beforeTokens,
+		"input_tokens_after":     afterTokens,
 		"output_budget_tokens":   outputBudgetTokens,
 		"before_message_count":   len(before.Messages),
 		"after_message_count":    len(after.Messages),
@@ -415,6 +420,11 @@ func buildContextProjectionSummaryPlan(conversation *ConversationFile, modelKey 
 }
 
 func buildContextProjectionSummaryPlanWithRecentTail(conversation *ConversationFile, modelKey string, existing *contextProjectionState, contextTokens int64, contextWindowTokens int64, reserveTokens int64, recentTailTurns int, force bool) (*compactionPlan, error) {
+	hardBudget := autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+	return buildContextProjectionSummaryPlanWithBudget(conversation, modelKey, existing, contextTokens, contextWindowTokens, reserveTokens, hardBudget, recentTailTurns, force)
+}
+
+func buildContextProjectionSummaryPlanWithBudget(conversation *ConversationFile, modelKey string, existing *contextProjectionState, contextTokens int64, contextWindowTokens int64, reserveTokens int64, hardBudget int64, recentTailTurns int, force bool) (*compactionPlan, error) {
 	if conversation == nil || contextWindowTokens <= 0 {
 		return nil, nil
 	}
@@ -422,7 +432,9 @@ func buildContextProjectionSummaryPlanWithRecentTail(conversation *ConversationF
 	if modelKey == "" {
 		return nil, fmt.Errorf("model key is required")
 	}
-	hardBudget := autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+	if hardBudget <= 0 {
+		hardBudget = autoCompactionBudgetTokens(contextWindowTokens, reserveTokens)
+	}
 	if hardBudget < 1 {
 		hardBudget = 1
 	}

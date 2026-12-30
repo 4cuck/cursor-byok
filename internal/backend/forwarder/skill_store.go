@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -402,7 +403,10 @@ func (s *SkillStore) writeActivatedSkillsToConversation(conversation *Conversati
 	if convID == "" {
 		return
 	}
-	conversation.LastActivatedSkills = names
+	if slices.Equal(conversation.LastActivatedSkills, names) {
+		return
+	}
+	conversation.LastActivatedSkills = append([]string(nil), names...)
 	snapshot := append([]string(nil), names...)
 	_, _ = s.convStore.UpdateConversationMeta(convID, func(c *ConversationFile) error {
 		c.LastActivatedSkills = snapshot

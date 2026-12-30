@@ -3,6 +3,7 @@ package bridge
 import (
 	"context"
 	"cursor/internal/appdata"
+	modeladapter "cursor/internal/backend/agent/model"
 	"cursor/internal/backend/forwarder"
 	serverconfig "cursor/internal/backend/server/config"
 	"cursor/internal/certs"
@@ -219,6 +220,23 @@ func (s *ProxyService) DeleteHistoryDebugLogs(sessionIDs []string) (int64, error
 // 返回释放的字节数。前端无需先枚举会话 ID。
 func (s *ProxyService) PurgeAllHistoryDebugLogs() (int64, error) {
 	return purgeAllHistoryDebugLogs()
+}
+
+// CursorBlobCacheStats 描述 Cursor 账户 KV Blob 的磁盘与内存占用。
+type CursorBlobCacheStats = modeladapter.CursorBlobCacheStats
+
+// CursorBlobPruneResult 描述安全清理未引用 Cursor KV Blob 的结果。
+type CursorBlobPruneResult = modeladapter.CursorBlobPruneResult
+
+// GetCursorBlobCacheStats 返回 Cursor 账户 KV Blob 的磁盘文件数、字节数与内存 LRU 统计。
+func (s *ProxyService) GetCursorBlobCacheStats() (CursorBlobCacheStats, error) {
+	return modeladapter.GetCursorBlobCacheStats()
+}
+
+// PruneCursorBlobCache 安全清理未被任何已保存会话 Checkpoint 引用的旧 Cursor KV Blob。
+// olderThanDays <= 0 表示清理全部未引用的孤儿 Blob；所有会话引用的 Blob 均受严格保护。
+func (s *ProxyService) PruneCursorBlobCache(olderThanDays int) (CursorBlobPruneResult, error) {
+	return modeladapter.PruneCursorBlobCache(olderThanDays)
 }
 
 // GetHistoryDebugUsage 返回所有调试日志的总占用字节数（含孤儿日志）。

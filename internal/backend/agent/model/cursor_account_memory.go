@@ -2,6 +2,7 @@ package modeladapter
 
 import (
 	"bytes"
+	"container/list"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"testing"
+	"time"
 
 	"cursor/gen/agentv1"
 	"cursor/internal/appdata"
@@ -19,23 +22,231 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+const (
+	cursorAccountMaxTurnSnapshots        = 20
+	cursorAccountDefaultBlobCacheBytes   = 128 * 1024 * 1024
+	cursorAccountMinBlobCacheBytes       = 16 * 1024 * 1024
+	cursorAccountMaxBlobMetaCacheEntries = 32768
+	cursorAccountDiskWriteQueueCapacity  = 2048
+)
+
+type cursorBlobLRUEntry struct {
+	key  string
+	data []byte
+}
+
+type cursorCachedBlobMeta struct {
+	role       string
+	empty      bool
+	isUserInfo bool
+	isSummary  bool
+	parsed     bool
+}
+
+type cursorAccountDiskJobKind int
+
+const (
+	cursorAccountDiskJobBlob cursorAccountDiskJobKind = iota
+	cursorAccountDiskJobState
+)
+
+type cursorAccountDiskJob struct {
+	kind   cursorAccountDiskJobKind
+	convID string
+	gen    uint64
+	path   string
+	data   []byte
+}
+
 // The IDE agent does not replay memory by pasting earlier turns into the next
 // user message. The server streams conversationCheckpointUpdate, the client
 // stores that state and every KV blob, and the next run sends the checkpoint
 // back as conversation_state with only the new user message.
 type cursorAccountMemory struct {
-	mu         sync.Mutex
-	states     map[string]*agentv1.ConversationStateStructure
-	turnStates map[string]map[int64]*agentv1.ConversationStateStructure
-	blobs      map[string][]byte
+	mu               sync.Mutex
+	states           map[string]*agentv1.ConversationStateStructure
+	stateHasMissing  map[string]bool
+	stateGen         map[string]uint64
+	turnStates       map[string]map[int64]*agentv1.ConversationStateStructure
+	blobs            map[string]*list.Element
+	blobLRU          *list.List
+	blobBytes        int64
+	maxBlobBytes     int64
+	asyncDiskWrite   bool
+	blobMeta         map[string]cursorCachedBlobMeta
+	blobMetaOrder    []string
+	persistedBlobKey map[string]struct{}
+
+	stateDiskMu sync.Mutex
+
+	diskOnce   sync.Once
+	diskCh     chan cursorAccountDiskJob
+	diskIdleMu sync.Mutex
+	diskWG     sync.WaitGroup
 }
 
-const cursorAccountMaxTurnSnapshots = 20
+func newCursorAccountMemory() *cursorAccountMemory {
+	return &cursorAccountMemory{
+		states:           map[string]*agentv1.ConversationStateStructure{},
+		stateHasMissing:  map[string]bool{},
+		stateGen:         map[string]uint64{},
+		turnStates:       map[string]map[int64]*agentv1.ConversationStateStructure{},
+		blobs:            map[string]*list.Element{},
+		blobLRU:          list.New(),
+		maxBlobBytes:     cursorAccountDefaultBlobCacheBytes,
+		asyncDiskWrite:   !testing.Testing(),
+		blobMeta:         map[string]cursorCachedBlobMeta{},
+		persistedBlobKey: map[string]struct{}{},
+	}
+}
 
-var cursorAgentMemory = &cursorAccountMemory{
-	states:     map[string]*agentv1.ConversationStateStructure{},
-	turnStates: map[string]map[int64]*agentv1.ConversationStateStructure{},
-	blobs:      map[string][]byte{},
+var cursorAgentMemory = newCursorAccountMemory()
+
+// ConfigureCursorAccountMemory updates the in-memory Cursor KV blob LRU cap
+// and asynchronous disk write toggle (hot-reloaded from user config).
+func ConfigureCursorAccountMemory(maxBlobCacheBytes int64, asyncDiskWrite bool) {
+	if maxBlobCacheBytes <= 0 {
+		maxBlobCacheBytes = cursorAccountDefaultBlobCacheBytes
+	} else if maxBlobCacheBytes < cursorAccountMinBlobCacheBytes {
+		maxBlobCacheBytes = cursorAccountMinBlobCacheBytes
+	}
+	cursorAgentMemory.mu.Lock()
+	cursorAgentMemory.maxBlobBytes = maxBlobCacheBytes
+	cursorAgentMemory.asyncDiskWrite = asyncDiskWrite
+	cursorAgentMemory.evictBlobsLocked()
+	cursorAgentMemory.mu.Unlock()
+}
+
+// FlushCursorAccountDiskWrites waits for any queued asynchronous Cursor blob
+// and checkpoint disk writes to complete (used on shutdown and in tests).
+func FlushCursorAccountDiskWrites() {
+	cursorAgentMemory.diskWG.Wait()
+}
+
+func (m *cursorAccountMemory) ensureDiskWorker() {
+	m.diskOnce.Do(func() {
+		m.diskCh = make(chan cursorAccountDiskJob, cursorAccountDiskWriteQueueCapacity)
+		go func() {
+			for job := range m.diskCh {
+				m.executeDiskJob(job)
+				m.diskWG.Done()
+			}
+		}()
+	})
+}
+
+func (m *cursorAccountMemory) enqueueDiskJob(job cursorAccountDiskJob) {
+	m.mu.Lock()
+	async := m.asyncDiskWrite
+	m.mu.Unlock()
+	if !async {
+		m.executeDiskJob(job)
+		return
+	}
+	m.ensureDiskWorker()
+	m.diskWG.Add(1)
+	select {
+	case m.diskCh <- job:
+	default:
+		// Queue saturated: write synchronously so no blob or checkpoint is ever dropped.
+		m.executeDiskJob(job)
+		m.diskWG.Done()
+	}
+}
+
+func (m *cursorAccountMemory) executeDiskJob(job cursorAccountDiskJob) {
+	if job.path == "" {
+		return
+	}
+	switch job.kind {
+	case cursorAccountDiskJobBlob:
+		if info, err := os.Stat(job.path); err == nil && !info.IsDir() {
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(job.path), 0o755); err != nil {
+			return
+		}
+		_ = os.WriteFile(job.path, job.data, 0o600)
+	case cursorAccountDiskJobState:
+		m.stateDiskMu.Lock()
+		defer m.stateDiskMu.Unlock()
+		m.mu.Lock()
+		currentGen := m.stateGen[job.convID]
+		m.mu.Unlock()
+		if currentGen != job.gen {
+			// A newer checkpoint or ClearCursorAccountState superseded this write.
+			return
+		}
+		if err := os.MkdirAll(filepath.Dir(job.path), 0o755); err != nil {
+			return
+		}
+		_ = os.WriteFile(job.path, job.data, 0o600)
+	}
+}
+
+func (m *cursorAccountMemory) evictBlobsLocked() {
+	limit := m.maxBlobBytes
+	if limit <= 0 {
+		limit = cursorAccountDefaultBlobCacheBytes
+	}
+	for m.blobBytes > limit && m.blobLRU.Len() > 1 {
+		elem := m.blobLRU.Back()
+		if elem == nil {
+			break
+		}
+		entry := elem.Value.(*cursorBlobLRUEntry)
+		m.blobLRU.Remove(elem)
+		delete(m.blobs, entry.key)
+		m.blobBytes -= int64(len(entry.data))
+	}
+}
+
+func (m *cursorAccountMemory) putBlobLocked(key string, data []byte) (alreadyCached bool) {
+	if elem, ok := m.blobs[key]; ok {
+		entry := elem.Value.(*cursorBlobLRUEntry)
+		m.blobBytes += int64(len(data)) - int64(len(entry.data))
+		entry.data = data
+		m.blobLRU.MoveToFront(elem)
+		m.evictBlobsLocked()
+		return true
+	}
+	entry := &cursorBlobLRUEntry{key: key, data: data}
+	elem := m.blobLRU.PushFront(entry)
+	m.blobs[key] = elem
+	m.blobBytes += int64(len(data))
+	m.evictBlobsLocked()
+	return false
+}
+
+func (m *cursorAccountMemory) getBlobLocked(key string) ([]byte, bool) {
+	elem, ok := m.blobs[key]
+	if !ok {
+		return nil, false
+	}
+	m.blobLRU.MoveToFront(elem)
+	entry := elem.Value.(*cursorBlobLRUEntry)
+	return entry.data, true
+}
+
+func (m *cursorAccountMemory) getBlobMeta(key string) (cursorCachedBlobMeta, bool) {
+	m.mu.Lock()
+	meta, ok := m.blobMeta[key]
+	m.mu.Unlock()
+	return meta, ok
+}
+
+func (m *cursorAccountMemory) putBlobMeta(key string, meta cursorCachedBlobMeta) {
+	m.mu.Lock()
+	if _, exists := m.blobMeta[key]; !exists {
+		m.blobMetaOrder = append(m.blobMetaOrder, key)
+	}
+	m.blobMeta[key] = meta
+	for len(m.blobMetaOrder) > cursorAccountMaxBlobMetaCacheEntries {
+		oldest := m.blobMetaOrder[0]
+		m.blobMetaOrder = m.blobMetaOrder[1:]
+		delete(m.blobMeta, oldest)
+	}
+	m.mu.Unlock()
 }
 
 var cursorAccountFrameNames []string
@@ -58,6 +269,16 @@ func cursorAccountNoteFrame(name string) {
 		cursorAccountFrameNames = append(cursorAccountFrameNames, name)
 	}
 	cursorAgentMemory.mu.Unlock()
+}
+
+func cursorAccountNoteFrameLazy(build func() string) {
+	cursorAgentMemory.mu.Lock()
+	room := len(cursorAccountFrameNames) < 80
+	cursorAgentMemory.mu.Unlock()
+	if !room || build == nil {
+		return
+	}
+	cursorAccountNoteFrame(build())
 }
 
 func cursorAccountServerMessageKind(msg *agentv1.AgentServerMessage) string {
@@ -120,12 +341,35 @@ func cursorAccountServerMessageKind(msg *agentv1.AgentServerMessage) string {
 // exists for conversationID. Header-only pre-turn bootstrap stubs (0 turns and
 // only system/<user_info> blobs) do not count as saved conversation memory.
 func HasCursorAccountState(conversationID string) bool {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return false
+	}
+	cursorAgentMemory.mu.Lock()
+	if state := cursorAgentMemory.states[conversationID]; state != nil {
+		// States in cursorAgentMemory.states are guaranteed to satisfy
+		// cursorAccountStateHasConversation when inserted.
+		cursorAgentMemory.mu.Unlock()
+		return true
+	}
+	cursorAgentMemory.mu.Unlock()
 	state := cursorAccountLoadState(conversationID)
 	return cursorAccountStateHasConversation(state)
 }
 
 // CursorAccountUsedTokens returns the upstream token count stored in the saved Cursor checkpoint.
 func CursorAccountUsedTokens(conversationID string) uint32 {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return 0
+	}
+	cursorAgentMemory.mu.Lock()
+	if state := cursorAgentMemory.states[conversationID]; state != nil {
+		used := state.GetTokenDetails().GetUsedTokens()
+		cursorAgentMemory.mu.Unlock()
+		return used
+	}
+	cursorAgentMemory.mu.Unlock()
 	state := cursorAccountLoadState(conversationID)
 	if state == nil || state.GetTokenDetails() == nil {
 		return 0
@@ -135,6 +379,21 @@ func CursorAccountUsedTokens(conversationID string) uint32 {
 
 // CursorAccountTokenDetails returns a clone of the upstream token details stored in the saved Cursor checkpoint.
 func CursorAccountTokenDetails(conversationID string) *agentv1.ConversationTokenDetails {
+	conversationID = strings.TrimSpace(conversationID)
+	if conversationID == "" {
+		return nil
+	}
+	cursorAgentMemory.mu.Lock()
+	if state := cursorAgentMemory.states[conversationID]; state != nil {
+		details := state.GetTokenDetails()
+		var cloned *agentv1.ConversationTokenDetails
+		if details != nil {
+			cloned, _ = proto.Clone(details).(*agentv1.ConversationTokenDetails)
+		}
+		cursorAgentMemory.mu.Unlock()
+		return cloned
+	}
+	cursorAgentMemory.mu.Unlock()
 	state := cursorAccountLoadState(conversationID)
 	if state == nil || state.GetTokenDetails() == nil {
 		return nil
@@ -149,8 +408,12 @@ func ClearCursorAccountState(conversationID string) {
 	if conversationID == "" {
 		return
 	}
+	cursorAgentMemory.stateDiskMu.Lock()
+	defer cursorAgentMemory.stateDiskMu.Unlock()
 	cursorAgentMemory.mu.Lock()
 	delete(cursorAgentMemory.states, conversationID)
+	delete(cursorAgentMemory.stateHasMissing, conversationID)
+	cursorAgentMemory.stateGen[conversationID]++
 	cursorAgentMemory.mu.Unlock()
 	if path := cursorAccountStatePath(conversationID); path != "" {
 		_ = os.Remove(path)
@@ -193,10 +456,6 @@ func SnapshotCursorAccountStateBeforeTurn(conversationID string, turnSeq int64) 
 	}
 	cloned, _ := proto.Clone(state).(*agentv1.ConversationStateStructure)
 	if cloned == nil {
-		return
-	}
-	sanitizeCursorAccountState(cloned)
-	if !cursorAccountStateHasConversation(cloned) {
 		return
 	}
 	cursorAgentMemory.mu.Lock()
@@ -253,7 +512,6 @@ func cursorAccountLoadTurnState(conversationID string, turnSeq int64) *agentv1.C
 		if state := byTurn[turnSeq]; state != nil {
 			cloned, _ := proto.Clone(state).(*agentv1.ConversationStateStructure)
 			cursorAgentMemory.mu.Unlock()
-			sanitizeCursorAccountState(cloned)
 			return cloned
 		}
 	}
@@ -391,7 +649,7 @@ func cursorAccountRememberState(conversationID string, state *agentv1.Conversati
 	if cloned == nil {
 		return
 	}
-	sanitizeCursorAccountState(cloned)
+	_, hasMissing := sanitizeCursorAccountStateWithStatus(cloned)
 	// Cursor emits an initial header-only checkpoint ([system, <user_info>],
 	// turns=0) at the start of a turn before any user/assistant exchange is
 	// committed. Never persist that empty bootstrap stub or let it overwrite a
@@ -401,6 +659,9 @@ func cursorAccountRememberState(conversationID string, state *agentv1.Conversati
 	}
 	cursorAgentMemory.mu.Lock()
 	cursorAgentMemory.states[conversationID] = cloned
+	cursorAgentMemory.stateHasMissing[conversationID] = hasMissing
+	cursorAgentMemory.stateGen[conversationID]++
+	gen := cursorAgentMemory.stateGen[conversationID]
 	cursorAgentMemory.mu.Unlock()
 	raw, err := proto.Marshal(cloned)
 	if err != nil {
@@ -410,10 +671,13 @@ func cursorAccountRememberState(conversationID string, state *agentv1.Conversati
 	if path == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
-	}
-	_ = os.WriteFile(path, raw, 0o600)
+	cursorAgentMemory.enqueueDiskJob(cursorAccountDiskJob{
+		kind:   cursorAccountDiskJobState,
+		convID: conversationID,
+		gen:    gen,
+		path:   path,
+		data:   raw,
+	})
 }
 
 // cursorAccountStateHasConversation reports whether state actually records at
@@ -435,26 +699,25 @@ func cursorAccountStateHasConversation(state *agentv1.ConversationStateStructure
 		if len(id) == 0 {
 			continue
 		}
-		data, ok := cursorAccountBlob(id)
-		if !ok || len(data) == 0 {
+		meta, found := inspectCursorRootMessageBlobByID(id)
+		if !found {
 			// Unknown/unbacked root ID (such as a unit-test fixture): treat as non-empty.
 			return true
 		}
-		role, empty, isUserInfo, isSummary, parsed := inspectCursorRootMessageBlob(data)
-		if !parsed {
+		if !meta.parsed {
 			return true
 		}
-		if empty {
+		if meta.empty {
 			continue
 		}
-		if isSummary {
+		if meta.isSummary {
 			return true
 		}
-		switch role {
+		switch meta.role {
 		case "system":
 			continue
 		case "user":
-			if !isUserInfo {
+			if !meta.isUserInfo {
 				return true
 			}
 		case "assistant", "tool":
@@ -485,22 +748,33 @@ type cursorRootBlobMeta struct {
 // placeholders, duplicate <user_info> headers, or pre-compaction messages
 // re-appended ahead of a newer <summary> block).
 func sanitizeCursorAccountState(state *agentv1.ConversationStateStructure) bool {
-	if state == nil || len(state.RootPromptMessagesJson) == 0 {
-		return false
-	}
-	cleaned, changed := sanitizeCursorAccountRootMessages(state.RootPromptMessagesJson)
-	if changed {
-		state.RootPromptMessagesJson = cleaned
-	}
+	changed, _ := sanitizeCursorAccountStateWithStatus(state)
 	return changed
 }
 
+func sanitizeCursorAccountStateWithStatus(state *agentv1.ConversationStateStructure) (changed bool, hasMissingBlobs bool) {
+	if state == nil || len(state.RootPromptMessagesJson) == 0 {
+		return false, false
+	}
+	cleaned, changed, hasMissing := sanitizeCursorAccountRootMessagesWithStatus(state.RootPromptMessagesJson)
+	if changed {
+		state.RootPromptMessagesJson = cleaned
+	}
+	return changed, hasMissing
+}
+
 func sanitizeCursorAccountRootMessages(ids [][]byte) ([][]byte, bool) {
+	cleaned, changed, _ := sanitizeCursorAccountRootMessagesWithStatus(ids)
+	return cleaned, changed
+}
+
+func sanitizeCursorAccountRootMessagesWithStatus(ids [][]byte) ([][]byte, bool, bool) {
 	if len(ids) == 0 {
-		return ids, false
+		return ids, false, false
 	}
 	kept := make([]cursorRootBlobMeta, 0, len(ids))
 	changed := false
+	hasMissing := false
 	seen := make(map[string]struct{}, len(ids))
 	for index, id := range ids {
 		if len(id) == 0 {
@@ -509,26 +783,27 @@ func sanitizeCursorAccountRootMessages(ids [][]byte) ([][]byte, bool) {
 		}
 		hexID := hex.EncodeToString(id)
 		meta := cursorRootBlobMeta{id: append([]byte(nil), id...)}
-		if data, ok := cursorAccountBlob(id); ok && len(data) > 0 {
-			role, empty, isUserInfo, isSummary, parsed := inspectCursorRootMessageBlob(data)
-			if parsed {
-				meta.role = role
-				meta.empty = empty
-				meta.isUserInfo = isUserInfo
-				meta.isSummary = isSummary
-				if index > 0 && role == "system" {
+		if inspected, found := inspectCursorRootMessageBlobByID(id); found {
+			if inspected.parsed {
+				meta.role = inspected.role
+				meta.empty = inspected.empty
+				meta.isUserInfo = inspected.isUserInfo
+				meta.isSummary = inspected.isSummary
+				if index > 0 && inspected.role == "system" {
 					changed = true
 					continue
 				}
-				if role == "assistant" && empty {
+				if inspected.role == "assistant" && inspected.empty {
 					changed = true
 					continue
 				}
-				if len(kept) > 1 && role == "user" && isUserInfo {
+				if len(kept) > 1 && inspected.role == "user" && inspected.isUserInfo {
 					changed = true
 					continue
 				}
 			}
+		} else {
+			hasMissing = true
 		}
 		if _, dup := seen[hexID]; dup && (meta.role == "system" || meta.isUserInfo || meta.isSummary) {
 			changed = true
@@ -561,13 +836,39 @@ func sanitizeCursorAccountRootMessages(ids [][]byte) ([][]byte, bool) {
 		}
 	}
 	if !changed {
-		return ids, false
+		return ids, false, hasMissing
 	}
 	out := make([][]byte, 0, len(kept))
 	for _, item := range kept {
 		out = append(out, item.id)
 	}
-	return out, true
+	return out, true, hasMissing
+}
+
+// inspectCursorRootMessageBlobByID returns memoized metadata for a content-addressed
+// root message blob so repeated sanitization passes never re-parse the same JSON.
+func inspectCursorRootMessageBlobByID(id []byte) (cursorCachedBlobMeta, bool) {
+	if len(id) == 0 {
+		return cursorCachedBlobMeta{}, false
+	}
+	key := hex.EncodeToString(id)
+	if cached, ok := cursorAgentMemory.getBlobMeta(key); ok {
+		return cached, true
+	}
+	data, ok := cursorAccountBlob(id)
+	if !ok || len(data) == 0 {
+		return cursorCachedBlobMeta{}, false
+	}
+	role, empty, isUserInfo, isSummary, parsed := inspectCursorRootMessageBlob(data)
+	meta := cursorCachedBlobMeta{
+		role:       role,
+		empty:      empty,
+		isUserInfo: isUserInfo,
+		isSummary:  isSummary,
+		parsed:     parsed,
+	}
+	cursorAgentMemory.putBlobMeta(key, meta)
+	return meta, true
 }
 
 func inspectCursorRootMessageBlob(data []byte) (role string, empty bool, isUserInfo bool, isSummary bool, ok bool) {
@@ -640,8 +941,21 @@ func cursorAccountLoadState(conversationID string) *agentv1.ConversationStateStr
 	cursorAgentMemory.mu.Lock()
 	if state := cursorAgentMemory.states[conversationID]; state != nil {
 		cloned, _ := proto.Clone(state).(*agentv1.ConversationStateStructure)
+		hasMissing := cursorAgentMemory.stateHasMissing[conversationID]
 		cursorAgentMemory.mu.Unlock()
-		sanitizeCursorAccountState(cloned)
+		if hasMissing && cloned != nil {
+			changed, stillMissing := sanitizeCursorAccountStateWithStatus(cloned)
+			if changed || !stillMissing {
+				cursorAgentMemory.mu.Lock()
+				if cursorAgentMemory.states[conversationID] == state {
+					if updated, ok := proto.Clone(cloned).(*agentv1.ConversationStateStructure); ok {
+						cursorAgentMemory.states[conversationID] = updated
+					}
+					cursorAgentMemory.stateHasMissing[conversationID] = stillMissing
+				}
+				cursorAgentMemory.mu.Unlock()
+			}
+		}
 		return cloned
 	}
 	cursorAgentMemory.mu.Unlock()
@@ -657,13 +971,23 @@ func cursorAccountLoadState(conversationID string) *agentv1.ConversationStateStr
 	if err := proto.Unmarshal(raw, state); err != nil {
 		return nil
 	}
-	cursorAccountRememberState(conversationID, state)
+	_, hasMissing := sanitizeCursorAccountStateWithStatus(state)
+	if !cursorAccountStateHasConversation(state) {
+		return nil
+	}
 	cloned, _ := proto.Clone(state).(*agentv1.ConversationStateStructure)
 	if cloned == nil {
 		return state
 	}
-	sanitizeCursorAccountState(cloned)
-	return cloned
+	cursorAgentMemory.mu.Lock()
+	cursorAgentMemory.states[conversationID] = cloned
+	cursorAgentMemory.stateHasMissing[conversationID] = hasMissing
+	cursorAgentMemory.mu.Unlock()
+	out, _ := proto.Clone(cloned).(*agentv1.ConversationStateStructure)
+	if out == nil {
+		return cloned
+	}
+	return out
 }
 
 func cursorAccountRememberBlob(id, data []byte) {
@@ -673,16 +997,27 @@ func cursorAccountRememberBlob(id, data []byte) {
 	key := hex.EncodeToString(id)
 	copied := append([]byte(nil), data...)
 	cursorAgentMemory.mu.Lock()
-	cursorAgentMemory.blobs[key] = copied
+	cursorAgentMemory.putBlobLocked(key, copied)
+	_, alreadyPersisted := cursorAgentMemory.persistedBlobKey[key]
+	if !alreadyPersisted {
+		if len(cursorAgentMemory.persistedBlobKey) >= cursorAccountMaxBlobMetaCacheEntries {
+			clear(cursorAgentMemory.persistedBlobKey)
+		}
+		cursorAgentMemory.persistedBlobKey[key] = struct{}{}
+	}
 	cursorAgentMemory.mu.Unlock()
-	path := cursorAccountBlobPath(key)
+	if alreadyPersisted {
+		return
+	}
+	path := cursorAccountBlobShardedPath(key)
 	if path == "" {
 		return
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return
-	}
-	_ = os.WriteFile(path, copied, 0o600)
+	cursorAgentMemory.enqueueDiskJob(cursorAccountDiskJob{
+		kind: cursorAccountDiskJobBlob,
+		path: path,
+		data: copied,
+	})
 }
 
 func cursorAccountPrintablePrefix(data []byte, limit int) string {
@@ -723,7 +1058,8 @@ func cursorAccountBlobSummary() string {
 	cursorAgentMemory.mu.Lock()
 	defer cursorAgentMemory.mu.Unlock()
 	parts := make([]string, 0, len(cursorAgentMemory.blobs))
-	for key, data := range cursorAgentMemory.blobs {
+	for key, elem := range cursorAgentMemory.blobs {
+		data := elem.Value.(*cursorBlobLRUEntry).data
 		state := &agentv1.ConversationStateStructure{}
 		kind := "raw"
 		if err := proto.Unmarshal(data, state); err == nil && (len(state.GetTurns()) > 0 || len(state.GetRootPromptMessagesJson()) > 0 || state.GetMode() != agentv1.AgentMode_AGENT_MODE_UNSPECIFIED) {
@@ -766,22 +1102,31 @@ func cursorAccountBlobExact(id []byte) ([]byte, bool) {
 	}
 	key := hex.EncodeToString(id)
 	cursorAgentMemory.mu.Lock()
-	if data, ok := cursorAgentMemory.blobs[key]; ok {
+	if data, ok := cursorAgentMemory.getBlobLocked(key); ok {
+		copied := append([]byte(nil), data...)
 		cursorAgentMemory.mu.Unlock()
-		return append([]byte(nil), data...), true
+		return copied, true
 	}
 	cursorAgentMemory.mu.Unlock()
-	path := cursorAccountBlobPath(key)
-	if path == "" {
-		return nil, false
+	// Prefer new sharded subdirectory layout, transparently falling back to legacy flat layout.
+	var data []byte
+	var err error
+	if sharded := cursorAccountBlobShardedPath(key); sharded != "" {
+		data, err = os.ReadFile(sharded)
 	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return nil, false
+	if err != nil || len(data) == 0 {
+		legacy := cursorAccountBlobPath(key)
+		if legacy == "" {
+			return nil, false
+		}
+		data, err = os.ReadFile(legacy)
+		if err != nil {
+			return nil, false
+		}
 	}
 	copied := append([]byte(nil), data...)
 	cursorAgentMemory.mu.Lock()
-	cursorAgentMemory.blobs[key] = copied
+	cursorAgentMemory.putBlobLocked(key, copied)
 	cursorAgentMemory.mu.Unlock()
 	return data, true
 }
@@ -825,10 +1170,246 @@ func parseCursorAccountTurnStateFilename(name string) (int64, bool) {
 	return turn, true
 }
 
-func cursorAccountBlobPath(key string) string {
+func cursorAccountBlobRootDir() string {
 	root := strings.TrimSpace(appdata.HistoryRootPath())
-	if root == "" || key == "" {
+	if root == "" {
 		return ""
 	}
-	return filepath.Join(root, "cursor-agent-blobs", key)
+	return filepath.Join(root, "cursor-agent-blobs")
+}
+
+func cursorAccountBlobPath(key string) string {
+	dir := cursorAccountBlobRootDir()
+	if dir == "" || key == "" {
+		return ""
+	}
+	return filepath.Join(dir, key)
+}
+
+func cursorAccountBlobShardedPath(key string) string {
+	dir := cursorAccountBlobRootDir()
+	if dir == "" || key == "" {
+		return ""
+	}
+	if len(key) < 2 {
+		return filepath.Join(dir, key)
+	}
+	return filepath.Join(dir, key[:2], key)
+}
+
+// CursorBlobCacheStats summarizes on-disk and in-memory Cursor KV blob usage.
+type CursorBlobCacheStats struct {
+	FileCount     int   `json:"fileCount"`
+	TotalBytes    int64 `json:"totalBytes"`
+	MemoryEntries int   `json:"memoryEntries"`
+	MemoryBytes   int64 `json:"memoryBytes"`
+}
+
+// CursorBlobPruneResult reports the result of safely pruning unreferenced blobs.
+type CursorBlobPruneResult struct {
+	DeletedFiles   int   `json:"deletedFiles"`
+	FreedBytes     int64 `json:"freedBytes"`
+	RemainingFiles int   `json:"remainingFiles"`
+	RemainingBytes int64 `json:"remainingBytes"`
+	ProtectedFiles int   `json:"protectedFiles"`
+}
+
+// GetCursorBlobCacheStats returns current Cursor KV blob storage and memory stats.
+func GetCursorBlobCacheStats() (CursorBlobCacheStats, error) {
+	stats := CursorBlobCacheStats{}
+	cursorAgentMemory.mu.Lock()
+	stats.MemoryEntries = len(cursorAgentMemory.blobs)
+	stats.MemoryBytes = cursorAgentMemory.blobBytes
+	cursorAgentMemory.mu.Unlock()
+
+	blobRoot := cursorAccountBlobRootDir()
+	if blobRoot == "" {
+		return stats, nil
+	}
+	err := walkCursorBlobFiles(blobRoot, func(_ string, _ string, info os.FileInfo) {
+		stats.FileCount++
+		stats.TotalBytes += info.Size()
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return stats, err
+	}
+	return stats, nil
+}
+
+// PruneCursorBlobCache removes unreferenced Cursor KV blob files older than
+// olderThanDays (0 removes all unreferenced blobs). Every blob referenced by
+// any saved cursor-agent-state.bin, turn snapshot, or live memory cache is
+// strictly protected so no conversation loses context.
+func PruneCursorBlobCache(olderThanDays int) (CursorBlobPruneResult, error) {
+	FlushCursorAccountDiskWrites()
+	result := CursorBlobPruneResult{}
+	blobRoot := cursorAccountBlobRootDir()
+	if blobRoot == "" {
+		return result, nil
+	}
+	referenced := collectProtectedCursorBlobKeys()
+	result.ProtectedFiles = len(referenced)
+	var cutoff time.Time
+	if olderThanDays > 0 {
+		cutoff = time.Now().Add(-time.Duration(olderThanDays) * 24 * time.Hour)
+	}
+	err := walkCursorBlobFiles(blobRoot, func(fullPath string, key string, info os.FileInfo) {
+		if _, protected := referenced[key]; protected {
+			result.RemainingFiles++
+			result.RemainingBytes += info.Size()
+			return
+		}
+		if !cutoff.IsZero() && info.ModTime().After(cutoff) {
+			result.RemainingFiles++
+			result.RemainingBytes += info.Size()
+			return
+		}
+		if rmErr := os.Remove(fullPath); rmErr == nil {
+			result.DeletedFiles++
+			result.FreedBytes += info.Size()
+		} else {
+			result.RemainingFiles++
+			result.RemainingBytes += info.Size()
+		}
+	})
+	if err != nil && !os.IsNotExist(err) {
+		return result, err
+	}
+	return result, nil
+}
+
+func walkCursorBlobFiles(blobRoot string, visit func(fullPath string, key string, info os.FileInfo)) error {
+	entries, err := os.ReadDir(blobRoot)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		full := filepath.Join(blobRoot, name)
+		if entry.IsDir() {
+			subEntries, subErr := os.ReadDir(full)
+			if subErr != nil {
+				continue
+			}
+			for _, sub := range subEntries {
+				if sub.IsDir() {
+					continue
+				}
+				info, infoErr := sub.Info()
+				if infoErr != nil {
+					continue
+				}
+				visit(filepath.Join(full, sub.Name()), sub.Name(), info)
+			}
+			continue
+		}
+		info, infoErr := entry.Info()
+		if infoErr != nil {
+			continue
+		}
+		visit(full, name, info)
+	}
+	return nil
+}
+
+func collectProtectedCursorBlobKeys() map[string]struct{} {
+	protected := make(map[string]struct{})
+	addID := func(raw []byte) {
+		if len(raw) == 0 {
+			return
+		}
+		protected[hex.EncodeToString(raw)] = struct{}{}
+		if len(raw) >= 34 && raw[0] == 0x0a && raw[1] == 0x20 {
+			protected[hex.EncodeToString(raw[2:34])] = struct{}{}
+		}
+	}
+	addState := func(state *agentv1.ConversationStateStructure) {
+		if state == nil {
+			return
+		}
+		for _, id := range state.GetRootPromptMessagesJson() {
+			addID(id)
+		}
+		for _, id := range state.GetTurns() {
+			addID(id)
+			// Also protect nested user_message and step blobs referenced inside each turn blob.
+			if rawTurn, ok := cursorAccountBlob(id); ok && len(rawTurn) > 0 {
+				turn := &agentv1.ConversationTurnStructure{}
+				if proto.Unmarshal(rawTurn, turn) == nil {
+					if agentTurn := turn.GetAgentConversationTurn(); agentTurn != nil {
+						addID(agentTurn.GetUserMessage())
+						for _, stepID := range agentTurn.GetSteps() {
+							addID(stepID)
+						}
+					}
+				}
+			}
+		}
+		addID(state.GetSummary())
+		addID(state.GetSummaryArchive())
+		for _, id := range state.GetSummaryArchives() {
+			addID(id)
+		}
+		addID(state.GetPlan())
+		for _, id := range state.GetTodos() {
+			addID(id)
+		}
+		for _, id := range state.GetRecentUserMessageIds() {
+			if trimmed := strings.TrimSpace(id); trimmed != "" {
+				protected[trimmed] = struct{}{}
+			}
+		}
+	}
+
+	// 1. Live in-memory states and cached blobs.
+	cursorAgentMemory.mu.Lock()
+	liveStates := make([]*agentv1.ConversationStateStructure, 0, len(cursorAgentMemory.states))
+	for _, st := range cursorAgentMemory.states {
+		if st != nil {
+			liveStates = append(liveStates, st)
+		}
+	}
+	for key := range cursorAgentMemory.blobs {
+		protected[key] = struct{}{}
+	}
+	cursorAgentMemory.mu.Unlock()
+	for _, st := range liveStates {
+		addState(st)
+	}
+
+	// 2. All persisted conversation checkpoints and turn snapshots on disk.
+	historyRoot := strings.TrimSpace(appdata.HistoryRootPath())
+	if historyRoot == "" {
+		return protected
+	}
+	convDirs, err := os.ReadDir(historyRoot)
+	if err != nil {
+		return protected
+	}
+	loadStateFile := func(path string) {
+		raw, readErr := os.ReadFile(path)
+		if readErr != nil || len(raw) == 0 {
+			return
+		}
+		st := &agentv1.ConversationStateStructure{}
+		if proto.Unmarshal(raw, st) == nil {
+			addState(st)
+		}
+	}
+	for _, entry := range convDirs {
+		if !entry.IsDir() || entry.Name() == "cursor-agent-blobs" || entry.Name() == "_debug" {
+			continue
+		}
+		convDir := filepath.Join(historyRoot, entry.Name())
+		loadStateFile(filepath.Join(convDir, "cursor-agent-state.bin"))
+		turnDir := filepath.Join(convDir, "cursor-agent-turn-states")
+		if turnEntries, turnErr := os.ReadDir(turnDir); turnErr == nil {
+			for _, te := range turnEntries {
+				if !te.IsDir() && strings.HasSuffix(te.Name(), ".bin") {
+					loadStateFile(filepath.Join(turnDir, te.Name()))
+				}
+			}
+		}
+	}
+	return protected
 }

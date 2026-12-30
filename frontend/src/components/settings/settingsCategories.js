@@ -15,7 +15,7 @@ export const SETTINGS_GROUPS = [
     key: "service",
     label: "服务与模型",
     nav: "common",
-    categories: ["cursor-service", "delegation"],
+    categories: ["cursor-service", "delegation", "performance"],
   },
   {
     key: "view",
@@ -55,6 +55,14 @@ export const SETTINGS_CATEGORIES = [
     nav: "common",
     description: "模型分组、任务委托与视觉委派。",
     icon: "icon-[mdi--robot-outline]",
+  },
+  {
+    id: "performance",
+    value: "performance",
+    label: "长会话性能",
+    nav: "common",
+    description: "长会话防卡顿、增量落盘、自动摘要速度与 Cursor Blob 缓存管理。",
+    icon: "icon-[mdi--speedometer]",
   },
   {
     id: "skills-mcp",
@@ -112,6 +120,7 @@ export const SETTINGS_CATEGORY_COMPONENTS = {
   general: defineAsyncComponent(() => import("@/components/settings/categories/GeneralSettings.vue")),
   "cursor-service": defineAsyncComponent(() => import("@/components/settings/categories/CursorServiceSettings.vue")),
   delegation: defineAsyncComponent(() => import("@/components/settings/categories/DelegationSettings.vue")),
+  performance: defineAsyncComponent(() => import("@/components/settings/categories/PerformanceSettings.vue")),
   "skills-mcp": defineAsyncComponent(() => import("@/components/settings/categories/SkillsMcpSettings.vue")),
   prompts: defineAsyncComponent(() => import("@/components/settings/categories/PromptSettings.vue")),
   overlay: defineAsyncComponent(() => import("@/components/settings/categories/OverlaySettings.vue")),

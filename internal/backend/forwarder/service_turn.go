@@ -335,18 +335,46 @@ func (service *Service) publishCheckpointWithOptionsAndAction(requestID string, 
 	if !ok || stream == nil {
 		return fmt.Errorf("request is not active: %s", requestID)
 	}
+	minInterval := service.configuredCheckpointMinSendInterval()
+	// Auto-adaptive mid-turn checkpoint spacing for very long conversations:
+	// when the user kept the default 1500ms interval and the chat has grown
+	// beyond 500 entries, smoothly ease non-forced mid-turn updates to 3000ms
+	// to reduce Cursor IDE renderer churn (forced/terminal checkpoints stay immediate).
+	if !force && service.perfConfig != nil && minInterval == checkpointMinSendInterval {
+		stream.mu.Lock()
+		entryCount := len(conversationEntries(stream.CheckpointConversation))
+		stream.mu.Unlock()
+		if entryCount >= 500 {
+			minInterval = 3000 * time.Millisecond
+		}
+	}
 	// Every tool dispatch and every tool result asks for a checkpoint. Inside
 	// the send interval the answer is always "later", and building the
 	// checkpoint to find that out walks the whole conversation on the stream's
 	// actor goroutine. Decide first; the deferred publish does the work once.
-	if !force && service.deferCheckpointInsideSendInterval(stream, requestID, time.Now().UTC()) {
+	if !force && service.deferCheckpointInsideSendInterval(stream, requestID, time.Now().UTC(), minInterval) {
+		return nil
+	}
+	// Serialize checkpoint builds per stream so a delayed timer callback and
+	// the stream actor never duplicate work concurrently.
+	stream.CheckpointBuildMu.Lock()
+	defer stream.CheckpointBuildMu.Unlock()
+	if !force && service.deferCheckpointInsideSendInterval(stream, requestID, time.Now().UTC(), minInterval) {
 		return nil
 	}
 	conversation, pendingExecs, pendingInteractions, err := service.snapshotCheckpointConversation(stream)
 	if err != nil {
 		return err
 	}
-	projection, err := service.projector.ProjectCheckpointProjection(conversation)
+	perfCfg := service.longChatPerformance()
+	recentBlobTurns := perfCfg.CheckpointRecentTurns
+	if recentBlobTurns < 0 {
+		recentBlobTurns = 0
+	}
+	projection, err := service.projector.ProjectCheckpointProjectionWithOptions(conversation, checkpointProjectionOptions{
+		MaxRootMessagesBytes: maxCheckpointWireBytes,
+		RecentBlobTurns:      recentBlobTurns,
+	})
 	if err != nil {
 		return err
 	}
@@ -416,13 +444,13 @@ func (service *Service) publishCheckpointWithOptionsAndAction(requestID string, 
 		}
 		return nil
 	}
-	if !force && !lastSentAt.IsZero() && now.Sub(lastSentAt) < checkpointMinSendInterval {
+	if !force && !lastSentAt.IsZero() && now.Sub(lastSentAt) < minInterval {
 		// Another checkpoint went out while this one was being built.
-		service.armDeferredCheckpointLocked(stream, requestID, checkpointMinSendInterval-now.Sub(lastSentAt))
+		service.armDeferredCheckpointLocked(stream, requestID, minInterval-now.Sub(lastSentAt))
 		stream.mu.Unlock()
 		if service.debug != nil {
 			service.debug.LogRuntime(context.Background(), requestID, stream.ConversationID, "checkpoint_skipped_rate_limited", map[string]any{
-				"wire_hash": wireHash, "wire_size": wireSize, "elapsed_since_last": now.Sub(lastSentAt).String(), "min_interval": checkpointMinSendInterval.String(), "pending_exec_count": len(pendingExecs),
+				"wire_hash": wireHash, "wire_size": wireSize, "elapsed_since_last": now.Sub(lastSentAt).String(), "min_interval": minInterval.String(), "pending_exec_count": len(pendingExecs),
 			})
 		}
 		return nil
@@ -441,25 +469,28 @@ func (service *Service) publishCheckpointWithOptionsAndAction(requestID string, 
 			"wire_hash": wireHash, "wire_size": wireSize, "force": force, "pending_exec_count": len(pendingExecs), "pending_interaction_count": len(pendingInteractions),
 		})
 	}
-	return service.queueCheckpointProjection(stream, projection, terminalAction)
+	return service.queueCheckpointProjectionWithWireMessage(stream, projection, message, terminalAction)
 }
 
 // deferCheckpointInsideSendInterval reports whether a non-forced checkpoint
 // falls inside the send interval. If it does, the deferred publish is armed
 // and the caller returns without building anything.
-func (service *Service) deferCheckpointInsideSendInterval(stream *ActiveStream, requestID string, now time.Time) bool {
+func (service *Service) deferCheckpointInsideSendInterval(stream *ActiveStream, requestID string, now time.Time, minInterval time.Duration) bool {
+	if minInterval <= 0 {
+		minInterval = checkpointMinSendInterval
+	}
 	stream.mu.Lock()
 	lastSentAt := stream.LastCheckpointSentAt
-	if lastSentAt.IsZero() || now.Sub(lastSentAt) >= checkpointMinSendInterval {
+	if lastSentAt.IsZero() || now.Sub(lastSentAt) >= minInterval {
 		stream.mu.Unlock()
 		return false
 	}
 	elapsed := now.Sub(lastSentAt)
-	service.armDeferredCheckpointLocked(stream, requestID, checkpointMinSendInterval-elapsed)
+	service.armDeferredCheckpointLocked(stream, requestID, minInterval-elapsed)
 	stream.mu.Unlock()
 	if service.debug != nil {
 		service.debug.LogRuntimeLazy(context.Background(), requestID, "", "checkpoint_skipped_rate_limited", func() map[string]any {
-			return map[string]any{"elapsed_since_last": elapsed.String(), "min_interval": checkpointMinSendInterval.String()}
+			return map[string]any{"elapsed_since_last": elapsed.String(), "min_interval": minInterval.String()}
 		})
 	}
 	return true

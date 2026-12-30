@@ -8,6 +8,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	modeladapter "cursor/internal/backend/agent/model"
 	"cursor/internal/backend/delegation"
 	"cursor/internal/backend/runtimeconfig"
 	"cursor/internal/historymetrics"
@@ -438,6 +439,52 @@ func (manager *Manager) LocalResponseCacheSettings() (enabled bool, ttl time.Dur
 	return cfg.Enabled, time.Duration(ttlSeconds) * time.Second, entries, cfg.Persist
 }
 
+// LongChatPerformanceSettings 返回热加载后的长会话性能调优配置。
+// 返回基础类型避免 forwarder <-> config 循环依赖。
+func (manager *Manager) LongChatPerformanceSettings() (
+	incrementalHistoryPersist bool,
+	historyPersistDebounce time.Duration,
+	checkpointMinInterval time.Duration,
+	checkpointRecentTurns int,
+	cursorFastPathEnabled bool,
+	autoCompactionThresholdPercent int,
+	autoCompactionMaxTokens int,
+	recentFullTurnsPreserved int,
+	staleToolResultMaxKB int,
+) {
+	cfg := DefaultLongChatPerformanceConfig()
+	if manager != nil {
+		cfg = normalizeLongChatPerformance(manager.Current().LongChatPerformance)
+	}
+	return cfg.IncrementalHistoryPersist,
+		time.Duration(cfg.HistoryPersistDebounceMs) * time.Millisecond,
+		time.Duration(cfg.CheckpointMinIntervalMs) * time.Millisecond,
+		cfg.CheckpointRecentTurns,
+		cfg.CursorFastPathEnabled,
+		cfg.AutoCompactionThresholdPercent,
+		cfg.AutoCompactionMaxTokens,
+		cfg.RecentFullTurnsPreserved,
+		cfg.StaleToolResultMaxKB
+}
+
+// CursorAccountMemorySettings 返回 Cursor 账户 KV Blob 内存缓存上限与异步落盘配置。
+func (manager *Manager) CursorAccountMemorySettings() (maxCacheBytes int64, asyncDiskWrite bool) {
+	cfg := DefaultLongChatPerformanceConfig()
+	if manager != nil {
+		cfg = normalizeLongChatPerformance(manager.Current().LongChatPerformance)
+	}
+	return int64(cfg.CursorBlobMemoryCacheMB) * 1024 * 1024, cfg.AsyncCursorBlobDiskWrite
+}
+
+// CursorBlobAutoPruneSettings 返回是否开启启动后台孤儿 Blob 自动清理及其保留天数。
+func (manager *Manager) CursorBlobAutoPruneSettings() (enabled bool, retentionDays int) {
+	cfg := DefaultLongChatPerformanceConfig()
+	if manager != nil {
+		cfg = normalizeLongChatPerformance(manager.Current().LongChatPerformance)
+	}
+	return cfg.AutoPruneOrphanBlobs, cfg.OrphanBlobRetentionDays
+}
+
 func (manager *Manager) IsObservabilityLogEnabled(ctx context.Context) bool {
 	if manager == nil {
 		return false
@@ -567,6 +614,11 @@ func (manager *Manager) LegacyRuntimeSnapshot(_ context.Context) (legacyruntime.
 func (manager *Manager) setCurrent(cfg Config) {
 	next := cloneConfig(cfg)
 	manager.current.Store(&next)
+	perf := normalizeLongChatPerformance(next.LongChatPerformance)
+	modeladapter.ConfigureCursorAccountMemory(
+		int64(perf.CursorBlobMemoryCacheMB)*1024*1024,
+		perf.AsyncCursorBlobDiskWrite,
+	)
 }
 
 func cloneConfig(input Config) Config {

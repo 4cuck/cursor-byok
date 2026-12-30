@@ -1,3 +1,20 @@
+## v1.0.66
+
+### Fixed
+
+- **Long chats no longer freeze for 15–35+ seconds per turn or per tool call (100% automatic, full context preserved)**:
+  - **Incremental WAL history persistence (`context.delta.jsonl`)**: Mid-turn and new-turn appends write only the new delta lines instead of reading, `json.Indent` pretty-printing, and atomically rewriting multi-hundred-MB `context.json` files every 250ms; `LoadConversation` transparently merges `context.json` + `context.delta.jsonl`, and `UpdateConversationMeta` now reads/writes only ~10 KB `state.json`.
+  - **Fast cached checkpoints & elimination of `checkpoint blob sync abandoned` timeouts**: `HistoryProjector` caches projected replay messages and checkpoint blobs per completed historical turn, `ProjectPromptReplayWithStableCount` computes `StableMessageCount` in a single pass, `trimCheckpointForWire` is now linear O(M) instead of O(M²), blob ACKs track remaining keys in O(1), and live checkpoints encode only the wire-bounded tail and sync recent-turn KV blobs instead of flooding Cursor IDE with tens of thousands of historical `SetBlob` frames.
+  - **Cursor Account fast path (e.g. `gemini-4-hydrogen`)**: When Cursor's cloud server already holds a saved upstream checkpoint, `driveProvider` skips redundant full-history local prompt recompilation (with automatic lazy full-history fallback if Cursor ever rejects the checkpoint), and `rewriteCheckpointTokenDetailsForClient` reads Cursor's upstream token breakdown directly without invoking `compiler.Compile`.
+  - **Fast structured-state & rewind scans**: `projectConversationStructuredState` checks `"tool_name"` in the JSON header in O(1) before unmarshaling `ToolCall` protos; `findUserMessageEntriesByMessageID` pre-filters before `protojson.Unmarshal`; `appendCursorTranscriptDelta` appends only new JSONL lines; `readHistoryTitle` streams `context.json` instead of reading entire multi-hundred-MB histories when opening Settings → History.
+  - **Cursor KV blob cache, sharding, and automatic safe orphan cleanup**: Cursor KV blob metadata is memoized, hot blobs use a bounded RAM LRU cache, new blobs write asynchronously into 256 sharded subdirectories (`cursor-agent-blobs/<2hex>/`) with seamless fallback to legacy flat files, and a low-priority startup pass safely prunes unreferenced orphan blobs older than 7 days while strictly protecting every blob (including nested turn/step blobs) referenced by any saved conversation checkpoint.
+
+### Added
+
+- **Settings → Service & Models → Long-Chat Performance**:
+  - One-click presets (*Full Context (Default)*, *Fast Long Chat (250K Auto-Summary)* for keeping 1M-window models like Gemini Hydrogen near fresh-chat LLM prefill speed while keeping recent turns verbatim, and *Maximum Verbatim*).
+  - Hot-reloaded controls for optional active context token cap, auto-summarize threshold %, recent full turns preserved, automatic/manual Cursor blob orphan cleanup with live disk/RAM stats, and a collapsible advanced local engine tuning section.
+
 ## v1.0.65
 
 ### Fixed
@@ -256,11 +273,11 @@
 
 > 名字里的 x64 / x32 / arm64 表示 CPU 架构，认准自己系统的类型下载即可。
 
-- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.65-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.65-windows-x64.zip`（绿色版）
-- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.65-windows-arm64-installer.exe` 或 `cursor-byok-1.0.65-windows-arm64.zip`
-- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.65-windows-x32-installer.exe` 或 `cursor-byok-1.0.65-windows-x32.zip`
-- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.65-macos-arm64.dmg` 或 `cursor-byok-1.0.65-macos-arm64.tar.gz`
-- **macOS Intel**：下载 `cursor-byok-1.0.65-macos-x64.dmg` 或 `cursor-byok-1.0.65-macos-x64.tar.gz`
-- **Linux 64 位**：下载 `cursor-byok-1.0.65-linux-x64.tar.gz`
+- **Windows 64 位（绝大多数 Windows 电脑）**：下载 `cursor-byok-1.0.66-windows-x64-installer.exe`（安装版，推荐）或 `cursor-byok-1.0.66-windows-x64.zip`（绿色版）
+- **Windows ARM64（骁龙/麒麟等 ARM 处理器的 Windows 电脑）**：下载 `cursor-byok-1.0.66-windows-arm64-installer.exe` 或 `cursor-byok-1.0.66-windows-arm64.zip`
+- **Windows 32 位（很老的低配电脑才需要）**：下载 `cursor-byok-1.0.66-windows-x32-installer.exe` 或 `cursor-byok-1.0.66-windows-x32.zip`
+- **macOS Apple Silicon（M1/M2/M3/M4 芯片）**：下载 `cursor-byok-1.0.66-macos-arm64.dmg` 或 `cursor-byok-1.0.66-macos-arm64.tar.gz`
+- **macOS Intel**：下载 `cursor-byok-1.0.66-macos-x64.dmg` 或 `cursor-byok-1.0.66-macos-x64.tar.gz`
+- **Linux 64 位**：下载 `cursor-byok-1.0.66-linux-x64.tar.gz`
 
 Windows 系统类型可在「设置 → 系统 → 关于 → 系统类型」查看；macOS 在「关于本机」查看芯片或处理器。

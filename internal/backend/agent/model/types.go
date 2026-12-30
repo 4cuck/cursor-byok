@@ -169,6 +169,9 @@ type StreamRequest struct {
 	// tells the model what finished the way it does for the IDE. It is set
 	// for the first pass of such a run only.
 	CursorConversationAction *agentv1.ConversationAction
+	// CursorFallbackMessages lazily supplies the full compiled history when a
+	// fast-path Cursor account turn has its saved upstream checkpoint rejected.
+	CursorFallbackMessages func() ([]Message, error)
 	// cursorRecovery is the lost Cursor account stream this call resumes
 	// from. The gateway sets it once per call, so that every attempt inside
 	// the call builds the same run message.

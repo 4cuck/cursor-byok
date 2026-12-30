@@ -11,6 +11,7 @@ import (
 	runtimecore "cursor/internal/backend/agent/core"
 	modeladapter "cursor/internal/backend/agent/model"
 	"cursor/internal/logger"
+	"google.golang.org/protobuf/proto"
 )
 
 // attachDelegationRunStates 把本地委派（delegation_aggregate）的运行状态写入
@@ -121,7 +122,63 @@ func (service *Service) rewriteCheckpointTokenDetailsForClient(stream *ActiveStr
 	if state.TokenDetails == nil {
 		state.TokenDetails = &agentv1.ConversationTokenDetails{}
 	}
-	state.TokenDetails.MaxTokens = clampInt64ToUint32(service.checkpointDisplayMaxTokens(stream, conversation))
+	maxTokens := clampInt64ToUint32(service.checkpointDisplayMaxTokens(stream, conversation))
+	state.TokenDetails.MaxTokens = maxTokens
+
+	// Fast path for Cursor Account models with saved upstream checkpoint:
+	// Cursor's server already owns the authoritative token details & breakdown.
+	// Check this BEFORE calling compiler.Compile so mid-turn checkpoints never
+	// recompile a 100+ MB local context.json only to discard the result.
+	isCursorAccount := service != nil && stream != nil && conversation != nil &&
+		service.cursorAccountModel(activeStreamModelID(stream)) &&
+		modeladapter.HasCursorAccountState(conversation.ConversationID)
+	if isCursorAccount {
+		upstreamDetails := modeladapter.CursorAccountTokenDetails(conversation.ConversationID)
+		used := uint32(0)
+		if upstreamDetails != nil && upstreamDetails.GetUsedTokens() > 0 {
+			used = upstreamDetails.GetUsedTokens()
+		} else if conversation.TokenDetailsUsedTokens > 0 {
+			used = conversation.TokenDetailsUsedTokens
+		}
+		if used > 0 {
+			state.TokenDetails.UsedTokens = used
+		}
+		if upstreamDetails != nil && upstreamDetails.GetBreakdown() != nil && len(upstreamDetails.GetBreakdown().GetCategories()) > 0 {
+			breakdown := upstreamDetails.GetBreakdown()
+			breakdown.MaxTokens = maxTokens
+			if state.TokenDetails.UsedTokens > 0 {
+				breakdown.TotalUsedTokens = state.TokenDetails.UsedTokens
+			}
+			state.TokenDetails.Breakdown = breakdown
+			if upstreamDetails.GetPromptContextUsageTree() != nil {
+				state.TokenDetails.PromptContextUsageTree = upstreamDetails.GetPromptContextUsageTree()
+			}
+			return
+		}
+		if state.TokenDetails.UsedTokens > 0 {
+			state.TokenDetails.Breakdown = estimateCheckpointPromptTokenBreakdown(CompiledConversation{}, false, state.TokenDetails.UsedTokens, maxTokens)
+			return
+		}
+	}
+
+	// Reuse cached checkpoint token details on the stream when ContextVersion and
+	// model have not changed since the last checkpoint build.
+	modelID := activeStreamModelID(stream)
+	if stream != nil && conversation != nil && conversation.ContextVersion > 0 {
+		stream.mu.Lock()
+		if stream.LastCheckpointTokenDetails != nil &&
+			stream.LastCheckpointTokenVersion == conversation.ContextVersion &&
+			stream.LastCheckpointTokenModelID == modelID &&
+			stream.LastCheckpointTokenDetails.GetMaxTokens() == maxTokens {
+			if cloned, ok := proto.Clone(stream.LastCheckpointTokenDetails).(*agentv1.ConversationTokenDetails); ok && cloned != nil {
+				stream.mu.Unlock()
+				state.TokenDetails = cloned
+				return
+			}
+		}
+		stream.mu.Unlock()
+	}
+
 	compiled, hasCompiled, projectionActive := service.checkpointCompiledConversation(stream, conversation)
 	state.TokenDetails.UsedTokens = clampInt64ToUint32(
 		service.checkpointDisplayUsedTokens(
@@ -133,28 +190,24 @@ func (service *Service) rewriteCheckpointTokenDetailsForClient(stream *ActiveStr
 			projectionActive,
 		),
 	)
-	if service != nil && stream != nil && conversation != nil &&
-		service.cursorAccountModel(activeStreamModelID(stream)) &&
-		modeladapter.HasCursorAccountState(conversation.ConversationID) {
-		if upstreamDetails := modeladapter.CursorAccountTokenDetails(conversation.ConversationID); upstreamDetails != nil && upstreamDetails.GetBreakdown() != nil && len(upstreamDetails.GetBreakdown().GetCategories()) > 0 {
-			breakdown := upstreamDetails.GetBreakdown()
-			breakdown.MaxTokens = state.TokenDetails.MaxTokens
-			if state.TokenDetails.UsedTokens > 0 {
-				breakdown.TotalUsedTokens = state.TokenDetails.UsedTokens
-			}
-			state.TokenDetails.Breakdown = breakdown
-			if upstreamDetails.GetPromptContextUsageTree() != nil {
-				state.TokenDetails.PromptContextUsageTree = upstreamDetails.GetPromptContextUsageTree()
-			}
-			return
-		}
+	if isCursorAccount {
 		state.TokenDetails.Breakdown = scalePromptTokenBreakdownToUsedTokens(
 			estimateCheckpointPromptTokenBreakdown(compiled, hasCompiled, state.TokenDetails.UsedTokens, state.TokenDetails.MaxTokens),
 			state.TokenDetails.UsedTokens,
 		)
-		return
+	} else {
+		state.TokenDetails.Breakdown = estimateCheckpointPromptTokenBreakdown(compiled, hasCompiled, state.TokenDetails.UsedTokens, state.TokenDetails.MaxTokens)
 	}
-	state.TokenDetails.Breakdown = estimateCheckpointPromptTokenBreakdown(compiled, hasCompiled, state.TokenDetails.UsedTokens, state.TokenDetails.MaxTokens)
+
+	if stream != nil && conversation != nil && conversation.ContextVersion > 0 {
+		if cloned, ok := proto.Clone(state.TokenDetails).(*agentv1.ConversationTokenDetails); ok && cloned != nil {
+			stream.mu.Lock()
+			stream.LastCheckpointTokenVersion = conversation.ContextVersion
+			stream.LastCheckpointTokenModelID = modelID
+			stream.LastCheckpointTokenDetails = cloned
+			stream.mu.Unlock()
+		}
+	}
 }
 
 func (service *Service) checkpointCompiledConversation(stream *ActiveStream, conversation *ConversationFile) (CompiledConversation, bool, bool) {

@@ -82,6 +82,7 @@ type Service struct {
 	delegationConfig         delegation.RuntimeConfigProvider
 	executorRegistry         *delegation.ExecutorRegistry
 	computerUseCfg           computerUseConfigProvider
+	perfConfig               longChatPerformanceConfigProvider
 	multitaskDelegation      *multitaskDelegationCoordinator
 	delegationRuntimeMu      sync.Mutex
 	nativeDelegations        map[string]*nativeDelegationRuntime
@@ -206,6 +207,7 @@ func (service *Service) PromptInjection() *promptinject.Manager {
 // NewService 在启动链路里会被构造两次（NewHost 与 Host.Start 各一次），
 // 配置保存时的 rebuild 也会再次构造，重复同步会白白占用磁盘 I/O。
 var transcriptBackfillOnce sync.Once
+var cursorBlobAutoPruneOnce sync.Once
 
 func NewService(historyRoot string, resolver modeladapter.ChannelResolver) *Service {
 	return newService(historyRoot, resolver, nil)
@@ -257,6 +259,26 @@ func newService(historyRoot string, resolver modeladapter.ChannelResolver, regis
 	if candidate, ok := resolver.(computerUseConfigProvider); ok {
 		computerUseCfg = candidate
 	}
+	var perfConfig longChatPerformanceConfigProvider
+	if candidate, ok := resolver.(longChatPerformanceConfigProvider); ok {
+		perfConfig = candidate
+	}
+	if perfConfig != nil {
+		store.SetIncrementalPersistProvider(func() bool {
+			inc, _, _, _, _, _, _, _, _ := perfConfig.LongChatPerformanceSettings()
+			return inc
+		})
+		projector.SetStaleToolResultLimitProvider(func() int {
+			_, _, _, _, _, _, _, _, staleKB := perfConfig.LongChatPerformanceSettings()
+			if staleKB < 0 {
+				return -1
+			}
+			if staleKB == 0 {
+				return staleToolResultReplayLimit
+			}
+			return staleKB * projectedReplayKiB
+		})
+	}
 	debug := newDebugRecorder(historyRoot, broker, debugConfig)
 	service := &Service{
 		store:                  store,
@@ -277,6 +299,7 @@ func newService(historyRoot string, resolver modeladapter.ChannelResolver, regis
 		delegationConfig:       delegationConfig,
 		executorRegistry:       registry,
 		computerUseCfg:         computerUseCfg,
+		perfConfig:             perfConfig,
 		mcpRuntime:             SharedMCPRuntimeRegistry(),
 		broker:                 broker,
 		recorder:               newArtifactRecorder(store, broker, debug),
@@ -311,6 +334,34 @@ func newService(historyRoot string, resolver modeladapter.ChannelResolver, regis
 			store.SyncAllCursorTranscriptsBestEffort()
 		})
 	})
+	// 后台低优先级安全清理超过保留期的未引用孤儿 Cursor KV Blob（严格保护所有已保存会话引用的 Blob），
+	// 防止 cursor-agent-blobs 目录膨胀到数十万文件拖慢 NTFS 与长会话读写。
+	if autoPruner, ok := resolver.(cursorBlobAutoPruneConfigProvider); ok {
+		cursorBlobAutoPruneOnce.Do(func() {
+			safego.Go("forwarder:cursor-blob-autoprune", func() {
+				timer := time.NewTimer(10 * time.Second)
+				defer timer.Stop()
+				select {
+				case <-timer.C:
+				case <-service.shutdownSignal():
+					return
+				}
+				enabled, retentionDays := autoPruner.CursorBlobAutoPruneSettings()
+				if !enabled {
+					return
+				}
+				res, err := modeladapter.PruneCursorBlobCache(retentionDays)
+				if err != nil {
+					logger.Warnf("forwarder cursor blob auto-prune failed: %v", err)
+					return
+				}
+				if res.DeletedFiles > 0 {
+					logger.Infof("forwarder cursor blob auto-prune deleted=%d freed_bytes=%d remaining=%d protected=%d retention_days=%d",
+						res.DeletedFiles, res.FreedBytes, res.RemainingFiles, res.ProtectedFiles, retentionDays)
+				}
+			})
+		})
+	}
 	service.registerStreamLifecycleHooks()
 	return service
 }
@@ -752,6 +803,7 @@ func (service *Service) Shutdown(ctx context.Context) error {
 	if err := service.usageStore.Flush(); err != nil {
 		logger.Errorf("forwarder usage flush on shutdown failed path=%s err=%v", service.usageStore.path, err)
 	}
+	modeladapter.FlushCursorAccountDiskWrites()
 	if service.broker == nil {
 		return nil
 	}

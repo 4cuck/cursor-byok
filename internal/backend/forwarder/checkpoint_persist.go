@@ -8,6 +8,17 @@ import (
 const checkpointPersistDebounce = 250 * time.Millisecond
 
 func maxEntrySeq(entries []HistoryEntry) int64 {
+	if len(entries) == 0 {
+		return 0
+	}
+	// Entries are appended in monotonic Seq order; check tail first and scan
+	// only if an unsorted fixture put a higher Seq earlier.
+	tail := entries[len(entries)-1].Seq
+	if len(entries) == 1 || tail >= entries[0].Seq {
+		if tail > 0 {
+			return tail
+		}
+	}
 	var maxSeq int64
 	for _, entry := range entries {
 		if entry.Seq > maxSeq {
@@ -31,6 +42,24 @@ func conversationEntries(conversation *ConversationFile) []HistoryEntry {
 	return conversation.Entries
 }
 
+// collectPendingEntriesSince collects entries with Seq > lastPersisted in
+// O(len(pending)) by walking backward from the append-only tail.
+func collectPendingEntriesSince(entries []HistoryEntry, lastPersisted int64) []HistoryEntry {
+	if len(entries) == 0 {
+		return nil
+	}
+	start := len(entries)
+	for start > 0 && entries[start-1].Seq > lastPersisted {
+		start--
+	}
+	if start == len(entries) {
+		return nil
+	}
+	pending := make([]HistoryEntry, len(entries)-start)
+	copy(pending, entries[start:])
+	return pending
+}
+
 func (service *Service) scheduleCheckpointPersist(stream *ActiveStream, conversationID string) {
 	if service == nil || service.store == nil || stream == nil {
 		return
@@ -39,12 +68,13 @@ func (service *Service) scheduleCheckpointPersist(stream *ActiveStream, conversa
 	if conversationID == "" {
 		return
 	}
+	debounce := service.configuredCheckpointPersistDebounce()
 	stream.mu.Lock()
 	if stream.CheckpointPersistTimer != nil {
 		stream.CheckpointPersistTimer.Stop()
 	}
 	conversationIDCopy := conversationID
-	stream.CheckpointPersistTimer = time.AfterFunc(checkpointPersistDebounce, func() {
+	stream.CheckpointPersistTimer = time.AfterFunc(debounce, func() {
 		_ = service.persistCheckpointDelta(stream, conversationIDCopy)
 	})
 	stream.mu.Unlock()
@@ -84,43 +114,43 @@ func (service *Service) persistCheckpointDelta(stream *ActiveStream, conversatio
 		stream.mu.Unlock()
 		return nil
 	}
-	conversation := cloneConversationFile(stream.CheckpointConversation)
+	// Snapshot metadata WITHOUT cloning all historical Entries (which may have
+	// tens of thousands of items / >100 MB on long chats), and collect only
+	// newly appended entries from the tail in O(pending).
+	metaSnapshot := cloneConversationMetaWithoutEntries(stream.CheckpointConversation)
 	lastPersisted := stream.CheckpointLastPersistedEntrySeq
 	// Everything up to snapshotMaxSeq is what this run can account for. The
 	// actor keeps appending while the store is being written; those entries
 	// have higher sequence numbers and belong to the next run.
-	snapshotMaxSeq := maxEntrySeq(conversation.Entries)
-	var pending []HistoryEntry
-	for _, entry := range conversation.Entries {
-		if entry.Seq > lastPersisted {
-			pending = append(pending, entry)
-		}
-	}
+	snapshotMaxSeq := maxEntrySeq(stream.CheckpointConversation.Entries)
+	pending := collectPendingEntriesSince(stream.CheckpointConversation.Entries, lastPersisted)
 	stream.mu.Unlock()
 
 	if len(pending) > 0 {
-		persisted, assigned, err := service.store.AppendEntries(conversationID, resetEntrySequences(pending))
+		persistedMeta, assigned, err := service.store.AppendEntriesWithMeta(conversationID, metaSnapshot, resetEntrySequences(pending))
 		if err != nil {
 			return err
 		}
 		stream.mu.Lock()
-		if stream.CheckpointConversation != nil && persisted != nil {
-			if len(stream.CheckpointConversation.Entries) >= len(persisted.Entries) {
-				mergeConversationMetadata(stream.CheckpointConversation, persisted)
-			} else {
-				stream.CheckpointConversation = cloneConversationFile(persisted)
+		if stream.CheckpointConversation != nil && persistedMeta != nil {
+			mergeConversationMetadataPreservingRuntime(stream.CheckpointConversation, persistedMeta)
+			if persistedMeta.NextEntrySeq > stream.CheckpointConversation.NextEntrySeq {
+				stream.CheckpointConversation.NextEntrySeq = persistedMeta.NextEntrySeq
+			}
+			if persistedMeta.ContextVersion > stream.CheckpointConversation.ContextVersion {
+				stream.CheckpointConversation.ContextVersion = persistedMeta.ContextVersion
 			}
 		}
-		stream.CheckpointLastPersistedEntrySeq = maxEntrySeq(assigned)
-		conversation = cloneConversationFile(stream.CheckpointConversation)
+		if assignedMax := maxEntrySeq(assigned); assignedMax > 0 {
+			stream.CheckpointLastPersistedEntrySeq = assignedMax
+		} else {
+			stream.CheckpointLastPersistedEntrySeq = snapshotMaxSeq
+		}
 		stream.mu.Unlock()
-	}
-
-	if conversation == nil {
-		return nil
-	}
-	if err := service.syncConversationRecord(conversationID, conversation); err != nil {
-		return err
+	} else if metaSnapshot != nil {
+		if err := service.syncConversationRecord(conversationID, metaSnapshot); err != nil {
+			return err
+		}
 	}
 
 	stream.mu.Lock()

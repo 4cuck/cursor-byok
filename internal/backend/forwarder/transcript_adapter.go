@@ -558,3 +558,49 @@ func writeCursorTranscriptAtomic(path string, data []byte) error {
 	renamed = true
 	return syncDirectory(filepath.Dir(path))
 }
+
+// appendCursorTranscriptDelta appends only newly projected entries to an
+// already-existing Cursor transcript JSONL file in O(len(entries)), avoiding
+// full-history regex scrubbing and whole-file rewrites on every mid-turn flush.
+func appendCursorTranscriptDelta(transcriptsFolder string, conversationID string, entries []HistoryEntry) (bool, error) {
+	if len(entries) == 0 {
+		return true, nil
+	}
+	path, err := cursorTranscriptPath(transcriptsFolder, conversationID)
+	if err != nil {
+		return false, err
+	}
+	info, statErr := os.Stat(path)
+	if statErr != nil || info.IsDir() {
+		return false, nil
+	}
+	var output bytes.Buffer
+	encoder := json.NewEncoder(&output)
+	encoder.SetEscapeHTML(false)
+	wrote := 0
+	for _, entry := range entries {
+		projected, ok, projErr := projectCursorTranscriptEntry(entry)
+		if projErr != nil {
+			return false, projErr
+		}
+		if !ok {
+			continue
+		}
+		if err := encoder.Encode(projected); err != nil {
+			return false, fmt.Errorf("encode cursor transcript delta line: %w", err)
+		}
+		wrote++
+	}
+	if wrote == 0 {
+		return true, nil
+	}
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, historyFilePerm)
+	if err != nil {
+		return false, err
+	}
+	if _, err := file.Write(output.Bytes()); err != nil {
+		_ = file.Close()
+		return false, err
+	}
+	return true, file.Close()
+}

@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"strings"
@@ -101,8 +102,12 @@ func findUserMessageEntriesByMessageID(entries []HistoryEntry, messageID string)
 		return nil
 	}
 	matches := make([]runRewindMatch, 0, 1)
+	needle := []byte(messageID)
 	for _, entry := range entries {
 		if strings.TrimSpace(entry.Kind) != "user_message" || len(entry.Payload) == 0 {
+			continue
+		}
+		if !bytes.Contains(entry.Payload, needle) {
 			continue
 		}
 		userMessage := &agentv1.UserMessage{}

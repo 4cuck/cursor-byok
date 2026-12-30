@@ -17,6 +17,18 @@
         }
       ]
     },
+    "00171dccb57b2860": {
+      "source": "运行模式预设",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 332,
+          "column": 9
+        }
+      ]
+    },
     "001d4ca7ee583885": {
       "source": "近 24 小时 Token 趋势",
       "kind": "text",
@@ -698,6 +710,18 @@
         }
       ]
     },
+    "054ed0cb57a0a0eb": {
+      "source": "最大原样保留",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 48,
+          "column": 12
+        }
+      ]
+    },
     "05a3ad9bb1daa59c": {
       "source": "终端命令",
       "kind": "text",
@@ -1200,6 +1224,18 @@
           "file": "src/components/diagnostics/ProviderDiagnosticsPanel.vue",
           "line": 139,
           "column": 51
+        }
+      ]
+    },
+    "0b526d06471685e2": {
+      "source": "Cursor Blob 存储维护",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 416,
+          "column": 22
         }
       ]
     },
@@ -2097,7 +2133,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 64,
+          "line": 72,
           "column": 18
         }
       ]
@@ -2390,6 +2426,18 @@
           "file": "src/views/ControlCenter.vue",
           "line": 16,
           "column": 27
+        }
+      ]
+    },
+    "163c5630a16108fe": {
+      "source": "Checkpoint 最小推送间隔（毫秒）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 588,
+          "column": 11
         }
       ]
     },
@@ -2730,6 +2778,18 @@
         }
       ]
     },
+    "198b16b1988572bc": {
+      "source": "正在统计本地 Cursor KV Blob 缓存占用…",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 168,
+          "column": 12
+        }
+      ]
+    },
     "199a929ad2ca4b1e": {
       "source": "账户通道待验证",
       "kind": "text",
@@ -2858,7 +2918,7 @@
       "refs": [
         {
           "file": "src/utils/configNormalize.js",
-          "line": 35,
+          "line": 41,
           "column": 12
         }
       ]
@@ -2959,7 +3019,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1376,
+          "line": 1403,
           "column": 32
         }
       ]
@@ -3009,6 +3069,18 @@
           "file": "src/components/settings/categories/AdvancedSettings.vue",
           "line": 270,
           "column": 35
+        }
+      ]
+    },
+    "1c2ccffe65b32e82": {
+      "source": "所有本地防卡顿优化（增量 WAL 落盘、Checkpoint 增量缓存、Cursor 账户快速路径、分片异步 Blob 与孤儿自动清理）均默认自动开启，无需手动配置。此处可按需选择大窗口模型的上下文摘要策略（热加载立即生效）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 333,
+          "column": 9
         }
       ]
     },
@@ -3200,7 +3272,7 @@
         },
         {
           "file": "src/services/clientApi.js",
-          "line": 935,
+          "line": 937,
           "column": 66
         }
       ]
@@ -3408,6 +3480,18 @@
         }
       ]
     },
+    "1fcd2aeeaeb7d4a8": {
+      "source": "当 Cursor 账户模型已有云端 Checkpoint 时跳过本地冗余全量 Prompt 重编译；若上游拒绝 Checkpoint 会自动回退全量历史恢复。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 532,
+          "column": 11
+        }
+      ]
+    },
     "1fdbb1a93a6f6889": {
       "source": "次 ·",
       "kind": "text",
@@ -3485,6 +3569,18 @@
           "file": "src/components/model-editor/ModelCapabilitiesSection.vue",
           "line": 57,
           "column": 66
+        }
+      ]
+    },
+    "20cd4a281f441a2e": {
+      "source": "已应用「{0}」",
+      "kind": "template",
+      "placeholders": 1,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 268,
+          "column": 21
         }
       ]
     },
@@ -3630,6 +3726,18 @@
         }
       ]
     },
+    "226972add9ed3a37": {
+      "source": "在后台队列分片写入 Cursor KV Blob 与上游 Checkpoint，避免同步磁盘 I/O 阻塞流式读取。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 550,
+          "column": 11
+        }
+      ]
+    },
     "227de288e5c952ec": {
       "source": "状态过滤",
       "kind": "text",
@@ -3639,6 +3747,18 @@
           "file": "src/components/supplier/SupplierModelToolbar.vue",
           "line": 65,
           "column": 112
+        }
+      ]
+    },
+    "22a1fb9c3c0577b6": {
+      "source": "默认 1500",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 600,
+          "column": 15
         }
       ]
     },
@@ -3948,6 +4068,18 @@
         }
       ]
     },
+    "2633fe96384f7f0f": {
+      "source": "清理全部孤儿 Blob",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 296,
+          "column": 30
+        }
+      ]
+    },
     "263fc3a57cc9cbcd": {
       "source": "探测 {0}",
       "kind": "template",
@@ -4054,7 +4186,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1991,
+          "line": 1999,
           "column": 15
         }
       ]
@@ -4651,6 +4783,11 @@
           "column": 17
         },
         {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 301,
+          "column": 17
+        },
+        {
           "file": "src/components/settings/categories/SkillsMcpSettings.vue",
           "line": 1116,
           "column": 7
@@ -4731,6 +4868,18 @@
           "file": "src/components/PromptPreviewModal.vue",
           "line": 33,
           "column": 69
+        }
+      ]
+    },
+    "2cdd300c3b2838ae": {
+      "source": "开始安全清理",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 300,
+          "column": 18
         }
       ]
     },
@@ -5015,6 +5164,18 @@
           "file": "src/views/ModelConfig.vue",
           "line": 553,
           "column": 78
+        }
+      ]
+    },
+    "2fbac2a3c179e49f": {
+      "source": "默认 128",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 642,
+          "column": 15
         }
       ]
     },
@@ -5410,7 +5571,7 @@
         },
         {
           "file": "src/services/clientApi.js",
-          "line": 708,
+          "line": 710,
           "column": 99
         }
       ]
@@ -6099,6 +6260,18 @@
         }
       ]
     },
+    "3b7ef9c74622179f": {
+      "source": "展开底层引擎微调项",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 500,
+          "column": 9
+        }
+      ]
+    },
     "3b844dd73df45920": {
       "source": "为技能 {0} 生成简介",
       "kind": "template",
@@ -6198,7 +6371,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 154,
+          "line": 155,
           "column": 12
         }
       ]
@@ -6672,6 +6845,18 @@
           "file": "src/components/charts/UsageHeatmapCalendar.vue",
           "line": 103,
           "column": 10
+        }
+      ]
+    },
+    "4140e0143f60f0c7": {
+      "source": "自动摘要触发比例（%）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 374,
+          "column": 9
         }
       ]
     },
@@ -7580,7 +7765,7 @@
         },
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 70,
+          "line": 78,
           "column": 12
         }
       ]
@@ -7604,7 +7789,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 159,
+          "line": 160,
           "column": 12
         }
       ]
@@ -7837,7 +8022,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 160,
+          "line": 161,
           "column": 12
         }
       ]
@@ -8060,8 +8245,20 @@
         },
         {
           "file": "src/services/clientApi.js",
-          "line": 590,
+          "line": 592,
           "column": 24
+        }
+      ]
+    },
+    "4f95ac11c956ecf8": {
+      "source": "历史落盘防抖（毫秒）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 567,
+          "column": 11
         }
       ]
     },
@@ -8142,6 +8339,18 @@
         }
       ]
     },
+    "50ce13587fde1ec4": {
+      "source": "默认 7",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 448,
+          "column": 13
+        }
+      ]
+    },
     "50db7447b966f5ef": {
       "source": "大小",
       "kind": "text",
@@ -8185,6 +8394,23 @@
           "file": "src/components/DelegationTaskStrip.vue",
           "line": 183,
           "column": 54
+        }
+      ]
+    },
+    "51743042a8404882": {
+      "source": "异步分片写入 Cursor Blob",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 549,
+          "column": 11
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 561,
+          "column": 13
         }
       ]
     },
@@ -8386,7 +8612,7 @@
         },
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 102,
+          "line": 110,
           "column": 12
         }
       ]
@@ -8403,7 +8629,7 @@
         },
         {
           "file": "src/services/clientApi.js",
-          "line": 866,
+          "line": 868,
           "column": 128
         }
       ]
@@ -8746,6 +8972,18 @@
         }
       ]
     },
+    "55b60449f02800de": {
+      "source": "应用启动后在后台低优先级清理超出保留天数的未引用 Cursor KV Blob（所有已保存会话引用的 Blob 均受严格保护），防止磁盘目录过度膨胀。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 419,
+          "column": 9
+        }
+      ]
+    },
     "55bfaec81d706c2f": {
       "source": "启用自定义注入",
       "kind": "text",
@@ -8818,7 +9056,7 @@
         },
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 104,
+          "line": 112,
           "column": 18
         }
       ]
@@ -9145,6 +9383,18 @@
           "file": "src/utils/configValidators.js",
           "line": 19,
           "column": 12
+        }
+      ]
+    },
+    "59cba3932e5ff3a8": {
+      "source": "展开高级参数",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 507,
+          "column": 14
         }
       ]
     },
@@ -10108,7 +10358,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 88,
+          "line": 96,
           "column": 18
         }
       ]
@@ -10250,6 +10500,16 @@
           "file": "src/components/settings/categories/GeneralSettings.vue",
           "line": 77,
           "column": 42
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 191,
+          "column": 42
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 219,
+          "column": 44
         },
         {
           "file": "src/components/settings/categories/PromptSettings.vue",
@@ -10511,7 +10771,7 @@
         },
         {
           "file": "src/utils/configNormalize.js",
-          "line": 81,
+          "line": 87,
           "column": 44
         }
       ]
@@ -10583,7 +10843,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1453,
+          "line": 1480,
           "column": 32
         }
       ]
@@ -10621,6 +10881,18 @@
           "file": "src/state/serviceViewState.js",
           "line": 15,
           "column": 46
+        }
+      ]
+    },
+    "665ff1fed482ea1c": {
+      "source": "默认 4（-1 = 不激进截断）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 663,
+          "column": 15
         }
       ]
     },
@@ -10702,6 +10974,18 @@
         }
       ]
     },
+    "6776df6f5fed2a21": {
+      "source": "0 = 跟随窗口比例",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 365,
+          "column": 13
+        }
+      ]
+    },
     "67ae2bf7dacfde5d": {
       "source": "应用数据目录",
       "kind": "text",
@@ -10711,6 +10995,23 @@
           "file": "src/views/Home.vue",
           "line": 225,
           "column": 30
+        }
+      ]
+    },
+    "67afa1290962e4fa": {
+      "source": "Cursor 账户快速路径",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 531,
+          "column": 11
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 543,
+          "column": 13
         }
       ]
     },
@@ -11062,6 +11363,18 @@
         }
       ]
     },
+    "6b53d01240fff714": {
+      "source": "将扫描全部已保存会话的 Checkpoint，仅删除未被任何会话引用且早于 {0} 天的 Cursor KV Blob 文件，不会影响现有会话上下文。确定继续吗？",
+      "kind": "template",
+      "placeholders": 1,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 299,
+          "column": 9
+        }
+      ]
+    },
     "6b6cde10fd0fb7d2": {
       "source": "问题分类",
       "kind": "text",
@@ -11083,6 +11396,18 @@
           "file": "src/components/control-center/ClaudeAccountsPanel.vue",
           "line": 130,
           "column": 40
+        }
+      ]
+    },
+    "6be08d43b60c7f23": {
+      "source": "自动或手动清理旧孤儿 Blob 时保留最近多少天内的未引用文件（1–365 天，默认 7 天）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 437,
+          "column": 9
         }
       ]
     },
@@ -11680,6 +12005,23 @@
           "file": "src/components/settings/delegation/DelegationExecutorsPanel.vue",
           "line": 137,
           "column": 91
+        }
+      ]
+    },
+    "72d7fc06b8759846": {
+      "source": "增量追加落盘（WAL）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 513,
+          "column": 11
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 525,
+          "column": 13
         }
       ]
     },
@@ -12324,6 +12666,18 @@
         }
       ]
     },
+    "794670c9c8878e75": {
+      "source": "上下文用量达到模型窗口该比例时触发自动摘要/非破坏性投影（30–95%，默认 90%）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 375,
+          "column": 9
+        }
+      ]
+    },
     "7979bcc8140f9f5d": {
       "source": "该模型不在内置能力目录中，能力（视觉/工具/上下文窗口等）未知。当前按保守策略运行：图片不会直传给该模型。 如需启用视觉等能力，请手动填写上方上下文窗口，并在「高级设置」中按需配置；也可在诊断页触发「自动配对」尝试从供应商目录补全。",
       "kind": "text",
@@ -12481,6 +12835,18 @@
           "file": "src/views/ModelEditor.vue",
           "line": 909,
           "column": 16
+        }
+      ]
+    },
+    "7b61b513a4a5e726": {
+      "source": "清理全部孤儿",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 492,
+          "column": 15
         }
       ]
     },
@@ -13023,6 +13389,18 @@
         }
       ]
     },
+    "805414aeaac48508": {
+      "source": "第三方模型回放历史轮次超大工具输出时的截断上限（1–128 KB，默认 4 KB；填 -1 禁用激进陈旧截断以最大化 Prompt Cache 稳定）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 652,
+          "column": 11
+        }
+      ]
+    },
     "807fc7d21153220b": {
       "source": "例如 cbk_...",
       "kind": "text",
@@ -13059,6 +13437,18 @@
           "file": "src/views/RequestMetrics.vue",
           "line": 239,
           "column": 50
+        }
+      ]
+    },
+    "80b3bc2c055c4615": {
+      "source": "Cursor Blob 内存缓存上限（MB）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 630,
+          "column": 11
         }
       ]
     },
@@ -13334,6 +13724,18 @@
         }
       ]
     },
+    "8387237336506916": {
+      "source": "已清理 {0} 个孤儿文件，释放 {1}（已保护 {2} 个活跃引用）",
+      "kind": "template",
+      "placeholders": 3,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 315,
+          "column": 21
+        }
+      ]
+    },
     "83a9a8823bdffc72": {
       "source": "Claude CLI 的登录凭据。macOS 把它存在钥匙串里，在终端运行下面的命令，把输出粘贴到这里：",
       "kind": "text",
@@ -13372,6 +13774,18 @@
           "file": "src/components/control-center/ClaudeAccountsPanel.vue",
           "line": 1234,
           "column": 1
+        }
+      ]
+    },
+    "83d1813fd61224a8": {
+      "source": "填 0 表示仅按模型窗口比例触发（完整保留原始长上下文）。若希望 1M 大窗口模型（如 Gemini Hydrogen）在超长会话下仍保持接近新会话的首字速度，可设为 200000–300000，超出后自动摘要旧轮次并保留近期完整上下文。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 353,
+          "column": 9
         }
       ]
     },
@@ -13437,6 +13851,18 @@
           "file": "src/components/settings/categories/PromptSettings.vue",
           "line": 521,
           "column": 40
+        }
+      ]
+    },
+    "84b31f99bff75897": {
+      "source": "将新消息与工具结果以追加日志（context.delta.jsonl）写入磁盘，避免每次落盘重写完整 context.json。读取时自动合并，完整保留全部历史。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 514,
+          "column": 11
         }
       ]
     },
@@ -13635,6 +14061,18 @@
         }
       ]
     },
+    "867bf88926f9bda7": {
+      "source": "将扫描全部已保存会话的 Checkpoint，仅删除未被任何会话引用的孤儿 Cursor KV Blob 文件，不会影响现有会话上下文。确定继续吗？",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 298,
+          "column": 9
+        }
+      ]
+    },
     "867c1a7f348b8138": {
       "source": "请先填写接口地址和访问密钥",
       "kind": "text",
@@ -13734,7 +14172,7 @@
         },
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 86,
+          "line": 94,
           "column": 12
         }
       ]
@@ -14131,6 +14569,18 @@
           "file": "src/components/diagnostics/ProviderDiagnosticsPanel.vue",
           "line": 131,
           "column": 10
+        }
+      ]
+    },
+    "8c0e153857c086e7": {
+      "source": "长会话性能",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/settingsCategories.js",
+          "line": 62,
+          "column": 12
         }
       ]
     },
@@ -14808,6 +15258,18 @@
         }
       ]
     },
+    "92ad6a9a25976366": {
+      "source": "清理旧孤儿",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 482,
+          "column": 15
+        }
+      ]
+    },
     "92d59eae0d229f42": {
       "source": "提示词注入与本地化。",
       "kind": "text",
@@ -14815,7 +15277,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 72,
+          "line": 80,
           "column": 18
         }
       ]
@@ -14827,7 +15289,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1416,
+          "line": 1443,
           "column": 32
         }
       ]
@@ -14839,7 +15301,7 @@
       "refs": [
         {
           "file": "src/services/clientApi.js",
-          "line": 201,
+          "line": 203,
           "column": 37
         }
       ]
@@ -14868,7 +15330,7 @@
         },
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 62,
+          "line": 70,
           "column": 12
         }
       ]
@@ -14882,6 +15344,18 @@
           "file": "src/services/browserBindings.js",
           "line": 815,
           "column": 35
+        }
+      ]
+    },
+    "93c3c2afe26dc8a0": {
+      "source": "应用预设失败",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 264,
+          "column": 42
         }
       ]
     },
@@ -15160,7 +15634,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 96,
+          "line": 104,
           "column": 18
         }
       ]
@@ -15542,12 +16016,12 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1675,
+          "line": 1702,
           "column": 32
         },
         {
           "file": "src/state/appState.js",
-          "line": 1696,
+          "line": 1723,
           "column": 32
         }
       ]
@@ -15831,6 +16305,18 @@
         }
       ]
     },
+    "9ac01892c8958da4": {
+      "source": "回合内多次工具结果合并写入磁盘的等待间隔（100–10000 ms，默认 500）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 568,
+          "column": 11
+        }
+      ]
+    },
     "9af74240d3ad065c": {
       "source": "尚未启用或暂无命中记录。",
       "kind": "text",
@@ -16018,6 +16504,18 @@
           "file": "src/views/ModelEditor.vue",
           "line": 1610,
           "column": 1
+        }
+      ]
+    },
+    "9d0158beaec02fba": {
+      "source": "高级本地引擎参数（一般无需修改）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 498,
+          "column": 22
         }
       ]
     },
@@ -16433,6 +16931,18 @@
           "file": "src/state/updateViewState.js",
           "line": 60,
           "column": 54
+        }
+      ]
+    },
+    "a1acc693c54565fc": {
+      "source": "在线 Checkpoint 同步轮数",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 609,
+          "column": 11
         }
       ]
     },
@@ -17265,6 +17775,18 @@
         }
       ]
     },
+    "a869f0e21b91055e": {
+      "source": "历史工具结果回放上限（KB）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 651,
+          "column": 11
+        }
+      ]
+    },
     "a898478be1813b95": {
       "source": "连接中",
       "kind": "text",
@@ -17673,6 +18195,18 @@
         }
       ]
     },
+    "ad274d3cd366ad7d": {
+      "source": "回合进行中向 Cursor IDE 推送非强制 Checkpoint 的最小间隔（250–15000 ms，默认 1500；长会话超过 500 条时自动放宽至 3000）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 589,
+          "column": 11
+        }
+      ]
+    },
     "ad5ec57b2ab4d9c5": {
       "source": "（自然语言解析）",
       "kind": "text",
@@ -17692,7 +18226,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 78,
+          "line": 86,
           "column": 12
         }
       ]
@@ -17822,6 +18356,11 @@
           "file": "src/components/settings/categories/HistorySettings.vue",
           "line": 560,
           "column": 16
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 472,
+          "column": 15
         }
       ]
     },
@@ -18131,6 +18670,18 @@
           "file": "src/components/RuntimeHealthBanner.vue",
           "line": 7,
           "column": 15
+        }
+      ]
+    },
+    "b228cf1f38610b17": {
+      "source": "默认 90",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 386,
+          "column": 13
         }
       ]
     },
@@ -18599,6 +19150,18 @@
         }
       ]
     },
+    "b7449ac7460d38a5": {
+      "source": "摘要时完整保留近期轮数",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 395,
+          "column": 9
+        }
+      ]
+    },
     "b765005f69fa971f": {
       "source": "例如：gpt-4.1",
       "kind": "text",
@@ -19027,6 +19590,18 @@
           "file": "src/views/ModelEditor.vue",
           "line": 1338,
           "column": 1
+        }
+      ]
+    },
+    "bb43d2209b366a44": {
+      "source": "长会话加速与上下文策略",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 330,
+          "column": 22
         }
       ]
     },
@@ -19907,6 +20482,18 @@
         }
       ]
     },
+    "c43eda4947c37d30": {
+      "source": "活跃上下文 Token 上限（可选）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 352,
+          "column": 9
+        }
+      ]
+    },
     "c47989854d251c72": {
       "source": "青碧",
       "kind": "text",
@@ -19926,7 +20513,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1472,
+          "line": 1499,
           "column": 32
         }
       ]
@@ -19940,6 +20527,18 @@
           "file": "src/components/settings/categories/HistorySettings.vue",
           "line": 304,
           "column": 57
+        }
+      ]
+    },
+    "c517b8912a260234": {
+      "source": "磁盘共 {0} 个文件（{1}），内存 LRU 缓存 {2} 项（{3}）。所有仍被任意已保存会话引用的 Blob 均受严格保护，不会丢失上下文。",
+      "kind": "template",
+      "placeholders": 4,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 173,
+          "column": 10
         }
       ]
     },
@@ -20063,6 +20662,18 @@
         }
       ]
     },
+    "c6eb923c239aecdf": {
+      "source": "未引用 Blob 保留天数",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 436,
+          "column": 9
+        }
+      ]
+    },
     "c705ce8d6f2f0ec1": {
       "source": "可选，用于「按渠道」列表汇总",
       "kind": "text",
@@ -20171,7 +20782,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 80,
+          "line": 88,
           "column": 18
         }
       ]
@@ -20640,6 +21251,30 @@
         }
       ]
     },
+    "cb0c38373ddd4201": {
+      "source": "极速长会话（250K 自动摘要）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 30,
+          "column": 12
+        }
+      ]
+    },
+    "cb22e273ec66f0dc": {
+      "source": "默认 500",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 579,
+          "column": 15
+        }
+      ]
+    },
     "cb4fcbb1c6a87140": {
       "source": "未核验公开用量接口",
       "kind": "text",
@@ -20885,7 +21520,7 @@
       "refs": [
         {
           "file": "src/utils/configNormalize.js",
-          "line": 38,
+          "line": 44,
           "column": 12
         }
       ]
@@ -21177,6 +21812,18 @@
         }
       ]
     },
+    "d1e6c6f018195b17": {
+      "source": "请输入有效数字",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 215,
+          "column": 27
+        }
+      ]
+    },
     "d2079d0f77b4528c": {
       "source": "视觉委派（统一读图入口）",
       "kind": "text",
@@ -21302,7 +21949,7 @@
       "refs": [
         {
           "file": "src/state/appState.js",
-          "line": 1538,
+          "line": 1565,
           "column": 14
         }
       ]
@@ -21709,7 +22356,7 @@
       "refs": [
         {
           "file": "src/components/settings/settingsCategories.js",
-          "line": 94,
+          "line": 102,
           "column": 12
         }
       ]
@@ -21747,6 +22394,23 @@
           "file": "src/components/settings/categories/HistorySettings.vue",
           "line": 692,
           "column": 280
+        }
+      ]
+    },
+    "d74b093e6b97c162": {
+      "source": "启动时自动清理孤儿 Blob",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 418,
+          "column": 9
+        },
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 430,
+          "column": 11
         }
       ]
     },
@@ -21880,6 +22544,18 @@
         }
       ]
     },
+    "d84d835e843d39bf": {
+      "source": "进程内热 Blob LRU 缓存上限（16–2048 MB，默认 128）。淘汰项仍保留在磁盘，需要时自动回源。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 631,
+          "column": 11
+        }
+      ]
+    },
     "d85ff08f9141848c": {
       "source": "正在检查",
       "kind": "text",
@@ -22002,6 +22678,18 @@
           "file": "src/components/settings/categories/HistorySettings.vue",
           "line": 872,
           "column": 130
+        }
+      ]
+    },
+    "d9c7d48f54fe5e94": {
+      "source": "默认 5",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 407,
+          "column": 13
         }
       ]
     },
@@ -22136,6 +22824,18 @@
           "file": "src/views/Diagnostics.vue",
           "line": 252,
           "column": 71
+        }
+      ]
+    },
+    "db41da5915be617e": {
+      "source": "长会话防卡顿、增量落盘、自动摘要速度与 Cursor Blob 缓存管理。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/settingsCategories.js",
+          "line": 64,
+          "column": 18
         }
       ]
     },
@@ -22943,7 +23643,7 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1994,
+          "line": 2002,
           "column": 26
         }
       ]
@@ -23153,7 +23853,7 @@
         },
         {
           "file": "src/state/appState.js",
-          "line": 155,
+          "line": 156,
           "column": 12
         },
         {
@@ -23739,6 +24439,18 @@
         }
       ]
     },
+    "ebd8fbcc4a065e98": {
+      "source": "统计 history/cursor-agent-blobs 目录中的文件数量与空间占用。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 171,
+          "column": 12
+        }
+      ]
+    },
     "ec83bb04d648120f": {
       "source": "协议模式",
       "kind": "text",
@@ -23987,13 +24699,25 @@
       "refs": [
         {
           "file": "src/services/browserBindings.js",
-          "line": 1995,
+          "line": 2003,
           "column": 26
         },
         {
           "file": "src/utils/providerUsageWindows.js",
           "line": 28,
           "column": 27
+        }
+      ]
+    },
+    "eef4d411abdcf754": {
+      "source": "本地 Blob 存储占用",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 457,
+          "column": 9
         }
       ]
     },
@@ -24081,6 +24805,18 @@
           "file": "src/views/ControlCenter.vue",
           "line": 14,
           "column": 52
+        }
+      ]
+    },
+    "efac4d2b0d667b9c": {
+      "source": "所有本地加速项均已使用最优自适应默认值；仅在排查问题或自定义极端工作负载时展开调整。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 501,
+          "column": 9
         }
       ]
     },
@@ -24549,6 +25285,18 @@
         }
       ]
     },
+    "f494ec441b238a8b": {
+      "source": "自动投影摘要旧轮次时，原样保留不压缩的最近对话轮数（1–30，默认 5）。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 396,
+          "column": 9
+        }
+      ]
+    },
     "f4d4bae588c4c0ff": {
       "source": "取消全选",
       "kind": "text",
@@ -24697,6 +25445,18 @@
           "file": "src/components/diagnostics/ProviderDiagnosticsPanel.vue",
           "line": 228,
           "column": 59
+        }
+      ]
+    },
+    "f5cd92e829b8128c": {
+      "source": "实时推送 Checkpoint 时仅同步最近 N 轮的 KV Blob（默认 12，填 -1 表示同步全部历史轮次）。完整历史始终保存在本地。",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 610,
+          "column": 11
         }
       ]
     },
@@ -25014,6 +25774,18 @@
         }
       ]
     },
+    "f8af6f45840a11a1": {
+      "source": "收起高级参数",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 507,
+          "column": 14
+        }
+      ]
+    },
     "f8efafccb1525142": {
       "source": "刷新提示词",
       "kind": "text",
@@ -25195,6 +25967,18 @@
           "file": "src/state/updateViewState.js",
           "line": 68,
           "column": 44
+        }
+      ]
+    },
+    "fadd242c184c8408": {
+      "source": "完整上下文（默认）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 26,
+          "column": 12
         }
       ]
     },
@@ -25492,6 +26276,18 @@
         }
       ]
     },
+    "fd5f80dc6639a739": {
+      "source": "清理 {0} 天前孤儿 Blob",
+      "kind": "template",
+      "placeholders": 1,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 296,
+          "column": 46
+        }
+      ]
+    },
     "fd714ab6bb25a813": {
       "source": "本机 API Key",
       "kind": "text",
@@ -25679,6 +26475,18 @@
           "file": "src/components/RuntimeHealthBanner.vue",
           "line": 9,
           "column": 12
+        }
+      ]
+    },
+    "ff7086775b5cbff3": {
+      "source": "默认 12（-1 = 全部）",
+      "kind": "text",
+      "placeholders": 0,
+      "refs": [
+        {
+          "file": "src/components/settings/categories/PerformanceSettings.vue",
+          "line": 621,
+          "column": 15
         }
       ]
     },

@@ -2,6 +2,7 @@ package bridge
 
 import (
 	"archive/zip"
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -132,25 +133,55 @@ func readHistoryState(path string) *historyStateFile {
 	return &state
 }
 
-// readHistoryTitle 从 context.json 提取首条用户消息的前缀作为会话标题。
+// readHistoryTitle 从 context.json 流式提取首条用户消息的前缀作为会话标题。
+// 使用 json.NewDecoder 流式解码，命中首条 user 文本后立即停止，避免打开历史页时把
+// 数十/上百 MB 的长会话 context.json 整文件读入内存。
 // 兼容新旧格式：新格式用户消息内容在 payload.text，旧格式在 content。
-// request_context 等注入条目不含用户文本，自然跳过。
 func readHistoryTitle(path string) string {
-	raw, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return ""
 	}
-	var doc historyContextFile
-	if err := json.Unmarshal(raw, &doc); err != nil {
+	defer file.Close()
+
+	dec := json.NewDecoder(bufio.NewReaderSize(file, 32*1024))
+	tok, err := dec.Token()
+	if err != nil || tok != json.Delim('{') {
 		return ""
 	}
-	for _, item := range doc.Items {
-		if strings.TrimSpace(item.Role) != "user" {
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return ""
+		}
+		key, ok := keyTok.(string)
+		if !ok {
+			return ""
+		}
+		if key != "items" {
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return ""
+			}
 			continue
 		}
-		if text := extractHistoryText(item); text != "" {
-			return truncateHistoryTitle(text)
+		arrTok, err := dec.Token()
+		if err != nil || arrTok != json.Delim('[') {
+			return ""
 		}
+		for dec.More() {
+			var item historyContextItem
+			if err := dec.Decode(&item); err != nil {
+				return ""
+			}
+			if strings.TrimSpace(item.Role) != "user" {
+				continue
+			}
+			if text := extractHistoryText(item); text != "" {
+				return truncateHistoryTitle(text)
+			}
+		}
+		return ""
 	}
 	return ""
 }
@@ -579,7 +610,7 @@ func exportSessionDebugBundleIn(historyRoot, logsRoot, sessionID string) (string
 	// 打包会话目录下的 state.json、context.json 与 debug/*。
 	// 不递归整个会话目录（避免把临时文件、残留目录都塞进证据包），
 	// 而是显式枚举排查证据所需的三类文件。
-	entries := []string{"state.json", "context.json"}
+	entries := []string{"state.json", "context.json", "context.delta.jsonl"}
 	for _, name := range entries {
 		src := filepath.Join(sessionDir, name)
 		if _, statErr := os.Stat(src); statErr != nil {

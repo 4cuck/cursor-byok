@@ -255,12 +255,22 @@ func (gateway *cursorAccountGateway) streamAuthorizedForAccount(ctx context.Cont
 	stateConversationID := cursorAccountStateConversationID(req)
 	usedSavedState := stateConversationID != "" && HasCursorAccountState(stateConversationID)
 	err := gateway.streamAuthorizedOnce(ctx, req, accountID, authorization, stateConversationID, 0, output.emit)
+	hydrateFallbackMessages := func() {
+		if req.CursorFallbackMessages == nil {
+			return
+		}
+		if full, fallbackErr := req.CursorFallbackMessages(); fallbackErr == nil && len(full) > 0 {
+			req.Messages = full
+		}
+		req.CursorFallbackMessages = nil
+	}
 	if errors.Is(err, errCursorAccountEmptyEndOfImage) && !output.forwarded && ctx.Err() == nil {
 		logger.Warnf("cursor account model emitted only <end_of_image> for conversation=%s; retrying turn", stateConversationID)
 		err = gateway.streamAuthorizedOnce(ctx, req, accountID, authorization, stateConversationID, 0, output.emit)
 		if errors.Is(err, errCursorAccountEmptyEndOfImage) && usedSavedState && !output.forwarded && ctx.Err() == nil {
 			logger.Warnf("cursor account model repeated <end_of_image> with saved checkpoint for conversation=%s; clearing checkpoint and retrying with bounded history", stateConversationID)
 			ClearCursorAccountState(stateConversationID)
+			hydrateFallbackMessages()
 			return gateway.streamAuthorizedOnce(ctx, req, accountID, authorization, stateConversationID, cursorAccountHistoryBudget(req.ResolvedContextWindowTokens), output.emit)
 		}
 	}
@@ -269,6 +279,7 @@ func (gateway *cursorAccountGateway) streamAuthorizedForAccount(ctx context.Cont
 	}
 	logger.Warnf("cursor account saved checkpoint rejected for conversation=%s; clearing checkpoint and retrying with bounded history: %v", stateConversationID, err)
 	ClearCursorAccountState(stateConversationID)
+	hydrateFallbackMessages()
 	return gateway.streamAuthorizedOnce(ctx, req, accountID, authorization, stateConversationID, cursorAccountHistoryBudget(req.ResolvedContextWindowTokens), output.emit)
 }
 
@@ -637,13 +648,14 @@ func readCursorAccountStream(ctx context.Context, appendFrame cursorAccountAppen
 	if err == nil {
 		sender.drain(cursorAccountAppendDrain)
 	}
+	FlushCursorAccountDiskWrites()
 	return err
 }
 
 func readCursorAccountFrames(ctx context.Context, streamCtx context.Context, sender *cursorAccountFrameSender, requestID, conversationID, modelID, providerLabel string, silentTimeout time.Duration, body io.Reader, appendErr <-chan error, toolResults <-chan *agentv1.ExecClientMessage, interactionReplies <-chan *agentv1.InteractionResponse, requestContext *agentv1.RequestContext, sink func(ModelEvent) error) error {
 	cursorAccountResetFrameLog()
 	var pending []byte
-	tmp := make([]byte, 8192)
+	tmp := make([]byte, 32768)
 	// reply sends frames the reader itself answers with: blob
 	// acknowledgements, request context, allowlist prechecks. The reader does
 	// not wait for them; a frame that could not be delivered comes back through
@@ -900,6 +912,13 @@ func readCursorAccountFrames(ctx context.Context, streamCtx context.Context, sen
 			flags := pending[0]
 			payload := append([]byte(nil), pending[5:5+size]...)
 			pending = pending[5+size:]
+			if len(pending) == 0 {
+				if cap(pending) > 1<<20 {
+					pending = nil
+				} else {
+					pending = pending[:0]
+				}
+			}
 			if flags&0x01 != 0 {
 				decoded, err := cursorAccountGunzip(payload)
 				if err != nil {
@@ -941,7 +960,7 @@ func readCursorAccountFrames(ctx context.Context, streamCtx context.Context, sen
 				cursorAccountNoteFrame(fmt.Sprintf("unmarshal_fail flags=%02x bytes=%d", flags, len(payload)))
 				continue
 			}
-			cursorAccountNoteFrame(cursorAccountServerMessageKind(msg))
+			cursorAccountNoteFrameLazy(func() string { return cursorAccountServerMessageKind(msg) })
 			if kv := msg.GetKvServerMessage(); kv != nil {
 				armSilent()
 				reply(true, mustCursorProto(cursorAccountKVReply(kv)))

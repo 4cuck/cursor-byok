@@ -32,6 +32,7 @@ import {
   OfferDefenderExclusion, GetDefenderExclusionState, DismissDefenderExclusion,
   GetTerminalEnvironmentStatus, ApplyTerminalEnvironment, InstallTerminalDependency,
   LoadDesktopSettings, SaveDesktopSettings, GetAutostartEnabled, SetAutostartEnabled,
+  GetCursorBlobCacheStats, PruneCursorBlobCache,
 } from "@bindings/cursor/internal/bridge/proxyservice.js";
 import { GetAdRuntime, OpenExternalURL } from "@bindings/cursor/internal/bridge/adservice.js";
 import {
@@ -103,6 +104,7 @@ const desktopMethods = {
   OfferDefenderExclusion, GetDefenderExclusionState, DismissDefenderExclusion,
   GetTerminalEnvironmentStatus, ApplyTerminalEnvironment, InstallTerminalDependency,
   LoadDesktopSettings, SaveDesktopSettings, GetAutostartEnabled, SetAutostartEnabled,
+  GetCursorBlobCacheStats, PruneCursorBlobCache,
 };
 
 const API_LOG_PREFIX = "[clientApi]";
@@ -975,4 +977,22 @@ export function refreshDelegationExecutorProbes() {
 
 export function installDelegationExecutor(id) {
   return desktopOrMock(() => InstallDelegationExecutor(id), "@bindings/cursor/internal/bridge/proxyservice.js", "InstallDelegationExecutor", [id]);
+}
+
+export function getCursorBlobCacheStats() {
+  return desktopOrMock(
+    { fileCount: 0, totalBytes: 0, memoryEntries: 0, memoryBytes: 0 },
+    "@bindings/cursor/internal/bridge/proxyservice.js",
+    "GetCursorBlobCacheStats",
+  );
+}
+
+export function pruneCursorBlobCache(olderThanDays = 7) {
+  return desktopOrMock(
+    { deletedFiles: 0, freedBytes: 0, remainingFiles: 0, remainingBytes: 0, protectedFiles: 0 },
+    "@bindings/cursor/internal/bridge/proxyservice.js",
+    "PruneCursorBlobCache",
+    [Number(olderThanDays) || 0],
+    { timeoutMs: AUTO_MATCH_TIMEOUT_MS },
+  );
 }

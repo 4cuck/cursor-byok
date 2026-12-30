@@ -75,7 +75,14 @@ func (compiler *DefaultPromptCompiler) Compile(conversation *ConversationFile, m
 	if err != nil {
 		return CompiledConversation{}, err
 	}
-	replayMessages, err := compiler.projector.ProjectPromptReplay(conversation)
+	currentTurnSeq := int64(0)
+	if conversation != nil {
+		currentTurnSeq = conversation.CurrentTurnSeq
+		if currentTurnSeq <= 0 {
+			currentTurnSeq = conversation.NextTurnSeq - 1
+		}
+	}
+	replayMessages, stableReplayCount, err := compiler.projector.ProjectPromptReplayWithStableCount(conversation, currentTurnSeq)
 	if err != nil {
 		return CompiledConversation{}, err
 	}
@@ -125,9 +132,11 @@ func (compiler *DefaultPromptCompiler) Compile(conversation *ConversationFile, m
 			Content: systemText,
 		})
 	}
-	stableReplayCount, err := compiler.stableReplayMessageCount(conversation, replayMessages)
-	if err != nil {
-		return CompiledConversation{}, err
+	if requestPrefixReplayCount := replayMessageCountFromRequestPrefix(conversation); requestPrefixReplayCount > stableReplayCount {
+		stableReplayCount = requestPrefixReplayCount
+	}
+	if stableReplayCount > len(replayMessages) {
+		stableReplayCount = len(replayMessages)
 	}
 	messages = append(messages, replayMessages...)
 	return CompiledConversation{

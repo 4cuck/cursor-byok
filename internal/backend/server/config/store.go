@@ -104,6 +104,24 @@ func (store *Store) Load(_ context.Context) (Config, error) {
 	if !yamlHasKey(data, "billingQuery") || !yamlHasNestedKey(data, "billingQuery", "enabled") {
 		current.BillingQuery = BillingQueryConfig{Enabled: DefaultBillingQueryEnabled}
 	}
+	// longChatPerformance 默认开启无损长会话加速：旧配置文件未出现该键或未显式写对应布尔子键时
+	// 回退默认值，避免 Go 零值 false 静默关闭增量落盘、Cursor 快速路径或异步 Blob 落盘。
+	if !yamlHasKey(data, "longChatPerformance") {
+		current.LongChatPerformance = DefaultLongChatPerformanceConfig()
+	} else {
+		if !yamlHasNestedKey(data, "longChatPerformance", "incrementalHistoryPersist") {
+			current.LongChatPerformance.IncrementalHistoryPersist = DefaultLongChatIncrementalHistoryPersist
+		}
+		if !yamlHasNestedKey(data, "longChatPerformance", "cursorFastPathEnabled") {
+			current.LongChatPerformance.CursorFastPathEnabled = DefaultLongChatCursorFastPathEnabled
+		}
+		if !yamlHasNestedKey(data, "longChatPerformance", "asyncCursorBlobDiskWrite") {
+			current.LongChatPerformance.AsyncCursorBlobDiskWrite = DefaultLongChatAsyncCursorBlobDiskWrite
+		}
+		if !yamlHasNestedKey(data, "longChatPerformance", "autoPruneOrphanBlobs") {
+			current.LongChatPerformance.AutoPruneOrphanBlobs = DefaultLongChatAutoPruneOrphanBlobs
+		}
+	}
 	normalized, err := NormalizeConfig(current)
 	if err != nil {
 		return DefaultConfig(), err

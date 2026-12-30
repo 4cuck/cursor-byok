@@ -264,6 +264,7 @@ func (gateway *DefaultProviderGateway) StartStream(ctx context.Context, req Prov
 		CursorInteractionReplies:  req.CursorInteractionReplies,
 		CursorRequestContext:      req.CursorRequestContext,
 		CursorConversationAction:  req.CursorConversationAction,
+		CursorFallbackMessages:    req.CursorFallbackMessages,
 		Messages:                  req.Messages,
 		StableMessageCount:        req.StableMessageCount,
 		Tools:                     append([]json.RawMessage(nil), req.Tools...),

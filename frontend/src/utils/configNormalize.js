@@ -1,6 +1,12 @@
 import { asArray, asBoolean, asPositiveInteger, asString } from "@/utils/valueCast";
 import { dedupeModelAdapters } from "@/utils/modelAdapter";
 import { normalizeDelegationExecutorPolicy } from "./delegationExecutorConfig.js";
+import {
+  DEFAULT_LONG_CHAT_PERFORMANCE,
+  normalizeLongChatPerformance,
+} from "./longChatPerformance.js";
+
+export { DEFAULT_LONG_CHAT_PERFORMANCE, normalizeLongChatPerformance };
 
 const SUPPORTED_ROUTE_MODES = new Set(["local", "upstream"]);
 const DEFAULT_MIRROR_CAPTURE_HOSTS = [
@@ -206,6 +212,7 @@ export function normalizeConfig(source) {
     externalAPI: normalizeExternalAPI(raw.externalAPI || raw.externalApi),
     // 本地响应缓存配置：保留在归一化白名单中，避免任何一次配置保存把它清空回默认值
     localResponseCache: normalizeLocalResponseCache(raw.localResponseCache),
+    longChatPerformance: normalizeLongChatPerformance(raw.longChatPerformance),
     mirrorCapture: normalizeMirrorCapture(raw.mirrorCapture),
     delegation: normalizeDelegation(raw.delegation),
     computerUse: normalizeComputerUse(raw.computerUse),

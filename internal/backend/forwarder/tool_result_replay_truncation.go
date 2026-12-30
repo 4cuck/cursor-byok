@@ -153,8 +153,20 @@ func compactActiveTurnToolResultsForBudget(conversation *ConversationFile, compi
 }
 
 func limitProjectedToolResultReplay(toolName string, content string, resultText string, fromStoredToolCall bool, historical bool) string {
+	return limitProjectedToolResultReplayWithStaleLimit(toolName, content, resultText, fromStoredToolCall, historical, staleToolResultReplayLimit)
+}
+
+func limitProjectedToolResultReplayWithStaleLimit(toolName string, content string, resultText string, fromStoredToolCall bool, historical bool, staleLimit int) string {
 	if compacted, ok := compactProjectedGenerateImageResultReplay(toolName, content, resultText); ok {
 		return compacted
+	}
+	staleEnabled := staleLimit >= 0
+	if staleLimit == 0 {
+		staleLimit = staleToolResultReplayLimit
+	}
+	staleThreshold := staleToolResultAggressiveThreshold
+	if staleLimit > staleThreshold {
+		staleThreshold = staleLimit
 	}
 	if historical {
 		if compacted, ok := compactHistoricalEditErrorReplay(toolName, content); ok {
@@ -170,7 +182,7 @@ func limitProjectedToolResultReplay(toolName string, content string, resultText 
 		content = compacted
 		fromStoredToolCall = false
 	}
-	if historical && len(content) > staleToolResultAggressiveThreshold {
+	if historical && staleEnabled && len(content) > staleThreshold {
 		if compacted, ok := compactHistoricalLsResultReplay(toolName, content, resultText); ok {
 			content = compacted
 			fromStoredToolCall = false
@@ -180,11 +192,11 @@ func limitProjectedToolResultReplay(toolName string, content string, resultText 
 	if !ok {
 		return strings.TrimSpace(content)
 	}
-	// 陈旧（非当前/上一轮）且明显过大的工具结果，把上限下调到 staleToolResultReplayLimit。
+	// 陈旧（非当前/上一轮）且明显过大的工具结果，把上限下调到 staleLimit。
 	// 这里只动投影给模型看的内容，不碰持久化历史，因此完全符合 append-only 与 prefix-cache 稳定性。
-	staleAggressive := historical && limit > staleToolResultReplayLimit && len(content) > staleToolResultAggressiveThreshold
+	staleAggressive := historical && staleEnabled && limit > staleLimit && len(content) > staleThreshold
 	if staleAggressive {
-		limit = staleToolResultReplayLimit
+		limit = staleLimit
 	}
 	content = strings.TrimSpace(content)
 	if len(content) <= limit {

@@ -153,8 +153,9 @@ func (service *Service) buildAutoCompactionPlan(stream *ActiveStream, conversati
 	if reserveTokens <= 0 {
 		reserveTokens = compactionAutoReserveTokens
 	}
-	// 对齐 Cursor 默认摘要启动阈值：min(window * 0.90, window - reserveTokens)。
-	budgetTokens := autoCompactionBudgetTokens(contextWindowSize, reserveTokens)
+	// 对齐 Cursor 默认摘要启动阈值：min(window * ratio, window - reserveTokens)，
+	// 并尊重管理面板中配置的自动压缩阈值占比与绝对 token 上限。
+	budgetTokens := service.configuredAutoCompactionBudgetTokens(contextWindowSize, reserveTokens)
 	preflightExceeded := contextTokens > 0 && contextTokens > budgetTokens
 	pendingExceeded := conversation.AutoCompactionPending && contextTokens > 0 && contextTokens > budgetTokens
 	if !pendingExceeded && !preflightExceeded {
@@ -173,13 +174,17 @@ func (service *Service) buildAutoCompactionPlan(stream *ActiveStream, conversati
 	if contextProjectionStateMode(existing) == contextProjectionModeRecentTail {
 		return nil, nil
 	}
-	plan, err := buildContextProjectionSummaryPlan(
+	recentTailTurns := service.longChatPerformance().RecentFullTurnsPreserved
+	plan, err := buildContextProjectionSummaryPlanWithBudget(
 		conversation,
 		contextProjectionModelKey(stream),
 		existing,
 		contextTokens,
 		contextWindowSize,
 		reserveTokens,
+		budgetTokens,
+		recentTailTurns,
+		false,
 	)
 	if err != nil {
 		return nil, err
@@ -187,16 +192,17 @@ func (service *Service) buildAutoCompactionPlan(stream *ActiveStream, conversati
 	if plan == nil && preflightExceeded {
 		// 滑动窗口压缩返回 nil（可能因轮次不足），但 prompt 确实超限。
 		// 用 force 模式重试：强制压缩，忽略 contextTokens <= hardBudget 的短路判断，
-		// 并让 buildContextProjectionSummaryPlanWithRecentTail 自适应减少尾部保留轮次。
+		// 并让 buildContextProjectionSummaryPlanWithBudget 自适应减少尾部保留轮次。
 		// 这样即使子代理刚启动轮次很少，也能压缩出空间而非直接报错。
-		plan, err = buildContextProjectionSummaryPlanWithRecentTail(
+		plan, err = buildContextProjectionSummaryPlanWithBudget(
 			conversation,
 			contextProjectionModelKey(stream),
 			existing,
 			contextTokens,
 			contextWindowSize,
 			reserveTokens,
-			contextProjectionRecentTailTurns,
+			budgetTokens,
+			recentTailTurns,
 			true,
 		)
 		if err != nil {
@@ -233,7 +239,7 @@ func (service *Service) contextProjectionPressureExceeded(stream *ActiveStream, 
 	if reserveTokens <= 0 {
 		reserveTokens = compactionAutoReserveTokens
 	}
-	budgetTokens := autoCompactionBudgetTokens(contextWindowSize, reserveTokens)
+	budgetTokens := service.configuredAutoCompactionBudgetTokens(contextWindowSize, reserveTokens)
 	return contextTokens > 0 && contextTokens > budgetTokens
 }
 
@@ -312,17 +318,19 @@ func (service *Service) buildForcedCompactionPlan(stream *ActiveStream, conversa
 	stream.mu.Lock()
 	overflowAttempts := stream.ContextOverflowCompactionAttempts
 	stream.mu.Unlock()
-	recentTailTurns := contextProjectionRecentTailTurns - overflowAttempts - 1
+	recentTailTurns := service.longChatPerformance().RecentFullTurnsPreserved - overflowAttempts - 1
 	if recentTailTurns < 1 {
 		recentTailTurns = 1
 	}
-	return buildContextProjectionSummaryPlanWithRecentTail(
+	budgetTokens := service.configuredAutoCompactionBudgetTokens(contextWindowSize, reserveTokens)
+	return buildContextProjectionSummaryPlanWithBudget(
 		conversation,
 		contextProjectionModelKey(stream),
 		existing,
 		contextTokens,
 		contextWindowSize,
 		reserveTokens,
+		budgetTokens,
 		recentTailTurns,
 		true,
 	)

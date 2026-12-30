@@ -46,6 +46,25 @@ func (service *Service) confirmedCheckpointBlob(conversationID string, key strin
 	return ok
 }
 
+func (service *Service) snapshotConfirmedCheckpointBlobs(conversationID string) map[string]struct{} {
+	if service == nil {
+		return nil
+	}
+	service.checkpointBlobMu.Lock()
+	defer service.checkpointBlobMu.Unlock()
+	conversationID = strings.TrimSpace(conversationID)
+	entry := service.checkpointBlobs[conversationID]
+	if entry == nil || len(entry.Confirmed) == 0 {
+		return nil
+	}
+	entry.LastAccess = time.Now().UTC()
+	snapshot := make(map[string]struct{}, len(entry.Confirmed))
+	for k := range entry.Confirmed {
+		snapshot[k] = struct{}{}
+	}
+	return snapshot
+}
+
 func (service *Service) confirmCheckpointBlob(conversationID string, key string) {
 	if service == nil || key == "" {
 		return
@@ -133,12 +152,20 @@ func (action checkpointTerminalAction) completionValue() *pendingTurnCompletion 
 }
 
 func (service *Service) queueCheckpointProjection(stream *ActiveStream, projection *CheckpointProjection, terminalAction checkpointTerminalAction) error {
+	return service.queueCheckpointProjectionWithWireMessage(stream, projection, nil, terminalAction)
+}
+
+func (service *Service) queueCheckpointProjectionWithWireMessage(stream *ActiveStream, projection *CheckpointProjection, wireMessage *agentv1.AgentServerMessage, terminalAction checkpointTerminalAction) error {
 	if service == nil || stream == nil || projection == nil || projection.State == nil {
 		return nil
 	}
-	state, ok := proto.Clone(projection.State).(*agentv1.ConversationStateStructure)
-	if !ok || state == nil {
-		return fmt.Errorf("clone checkpoint state")
+	var state *agentv1.ConversationStateStructure
+	if wireMessage == nil {
+		cloned, ok := proto.Clone(projection.State).(*agentv1.ConversationStateStructure)
+		if !ok || cloned == nil {
+			return fmt.Errorf("clone checkpoint state")
+		}
+		state = cloned
 	}
 
 	stream.mu.Lock()
@@ -157,19 +184,23 @@ func (service *Service) queueCheckpointProjection(stream *ActiveStream, projecti
 		terminalAction = mergeCheckpointTerminalAction(stream.PendingCheckpoint.TerminalAction, terminalAction)
 	}
 	required := make(map[string]struct{}, len(projection.Blobs))
+	remaining := make(map[string]struct{})
 	toWrite := make([]struct {
 		requestID uint32
 		blob      CheckpointBlob
 	}, 0, len(projection.Blobs))
+	// Acquire checkpointBlobMu once for the whole batch instead of per-blob.
+	confirmedSet := service.snapshotConfirmedCheckpointBlobs(stream.ConversationID)
 	for _, blob := range projection.Blobs {
 		key := checkpointBlobKey(blob.ID)
 		if key == "" {
 			continue
 		}
 		required[key] = struct{}{}
-		if service.confirmedCheckpointBlob(stream.ConversationID, key) {
+		if _, ok := confirmedSet[key]; ok {
 			continue
 		}
+		remaining[key] = struct{}{}
 		if _, pending := stream.PendingCheckpointBlobRequests[key]; pending {
 			continue
 		}
@@ -191,7 +222,9 @@ func (service *Service) queueCheckpointProjection(stream *ActiveStream, projecti
 	stream.PendingCheckpoint = &pendingCheckpointPublish{
 		Revision:       revision,
 		State:          state,
+		WireMessage:    wireMessage,
 		Required:       required,
+		Remaining:      remaining,
 		TerminalAction: terminalAction,
 	}
 	if terminalAction.kind != checkpointTerminalActionNone {
@@ -272,6 +305,11 @@ func (service *Service) handleCheckpointBlobResult(stream *ActiveStream, message
 		))
 	}
 	service.confirmCheckpointBlob(conversationID, write.Key)
+	stream.mu.Lock()
+	if stream.PendingCheckpoint != nil && stream.PendingCheckpoint.Remaining != nil {
+		delete(stream.PendingCheckpoint.Remaining, write.Key)
+	}
+	stream.mu.Unlock()
 	return service.publishReadyCheckpoint(stream)
 }
 
@@ -285,19 +323,30 @@ func (service *Service) publishReadyCheckpoint(stream *ActiveStream) error {
 		stream.mu.Unlock()
 		return nil
 	}
-	for key := range pending.Required {
-		if !service.confirmedCheckpointBlob(stream.ConversationID, key) {
+	if pending.Remaining != nil {
+		if len(pending.Remaining) > 0 {
 			stream.mu.Unlock()
 			return nil
+		}
+	} else {
+		for key := range pending.Required {
+			if !service.confirmedCheckpointBlob(stream.ConversationID, key) {
+				stream.mu.Unlock()
+				return nil
+			}
 		}
 	}
 	stream.PendingCheckpoint = nil
 	state := pending.State
+	wireMessage := pending.WireMessage
 	terminalAction := pending.TerminalAction
 	stream.UpdatedAt = time.Now().UTC()
 	stream.mu.Unlock()
 	clearStreamTimer(stream, providerTimerKey(streamTimerCheckpointBlobs, ""))
-	if err := service.broker.Publish(stream.RequestID, StreamEvent{Message: buildCheckpointMessage(state)}); err != nil {
+	if wireMessage == nil {
+		wireMessage = buildCheckpointMessage(state)
+	}
+	if err := service.broker.Publish(stream.RequestID, StreamEvent{Message: wireMessage}); err != nil {
 		return err
 	}
 	switch terminalAction.kind {
